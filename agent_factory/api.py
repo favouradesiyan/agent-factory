@@ -129,7 +129,8 @@ def follow_up(work_id: UUID, body: Message, key: Key):
 def status(work_id: UUID):
     with connect() as db:
         rows = db.execute(
-            "SELECT w.run_id, w.hold, w.agent, w.remote_id, t.position, t.content, t.reply FROM work w "
+            "SELECT w.run_id, w.hold, w.agent, w.remote_id, t.position, t.content, t.reply, "
+            "t.remote_run_id, t.reply_seq FROM work w "
             "JOIN turns t ON w.id = t.work_id WHERE w.id = %s ORDER BY t.position",
             (work_id,),
         ).fetchall()
@@ -145,7 +146,8 @@ def status(work_id: UUID):
             "queued" if rows[-1]["reply"] is None else "idle"
         ),
         "turns": [
-            {"position": r["position"], "content": r["content"], "reply": r["reply"]}
+            {"position": r["position"], "content": r["content"], "reply": r["reply"],
+             "remote_run_id": r["remote_run_id"], "reply_seq": r["reply_seq"]}
             for r in rows
         ],
     }
