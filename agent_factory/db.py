@@ -16,7 +16,8 @@ def connect():
 def migrate():
     with connect() as db:
         db.execute("SELECT pg_advisory_xact_lock(712011)")
-        db.execute(Path(__file__).with_name("001_initial.sql").read_text())
+        for script in sorted(Path(__file__).parent.glob("[0-9]*.sql")):
+            db.execute(script.read_text())
 
 
 if __name__ == "__main__":
