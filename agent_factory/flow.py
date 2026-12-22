@@ -24,6 +24,10 @@ def verify(plan):
     allowed = projects()
     roles = agents()
     names = (plan.planner, plan.implementer, plan.reviewer)
+    grants = json.loads(os.getenv("FACTORY_ROLES", "{}"))
+    for role, name in zip(("planner", "implementer", "reviewer"), names):
+        if name not in grants.get(role, []):
+            raise Blocked("role outside configured policy")
     if any(t.project not in allowed for t in plan.tasks):
         raise Blocked("project is not allowed")
     if any(not roles.get(n) for n in names) or roles[plan.reviewer] in {

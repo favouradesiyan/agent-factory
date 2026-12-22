@@ -7,6 +7,7 @@ from .kora import Kora, advance, agents
 
 from .db import connect
 from .flow import tick
+from .slack import deliver
 
 
 def simulate(run_id, position, content):
@@ -48,5 +49,7 @@ if __name__ == "__main__":
         changed |= process_one()
         if client:
             changed |= advance(client)
+        if os.getenv("SLACK_BOT_TOKEN"):
+            changed |= deliver()
         if not changed:
             sleep(0.5)

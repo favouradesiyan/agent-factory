@@ -12,12 +12,13 @@ from pydantic import BaseModel, ConfigDict, StringConstraints
 from .db import connect
 from .kora import agents
 from .plan import Name, Plan
-from . import flow
+from . import flow, slack
 from fastapi.responses import JSONResponse
 
 app = FastAPI(title="Agent Factory local demo")
 Key = Annotated[str, Header(alias="Idempotency-Key", pattern=r"^[!-~]{1,128}$")]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8000, pattern=r"^[^\x00]+$")]
+app.add_api_route("/hooks/slack/events", slack.receive, methods=["POST"])
 ROOT = "/v1/factory/work"
 
 

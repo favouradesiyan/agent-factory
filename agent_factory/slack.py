@@ -1,0 +1,199 @@
+"""Signed Slack intake, thread ownership and a durable notification outbox."""
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+from uuid import uuid4
+
+import httpx
+from fastapi import HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from pydantic import ValidationError
+
+from . import flow
+from .db import connect
+from .plan import Plan
+
+
+def decode(raw, headers):
+    secret = os.getenv("SLACK_SIGNING_SECRET")
+    if not secret:
+        raise HTTPException(404)
+    stamp = headers.get("x-slack-request-timestamp", "")
+    if not re.fullmatch("[0-9]{1,12}", stamp) or abs(time.time() - int(stamp)) > 300:
+        raise HTTPException(401)
+    signed = b"v0:" + stamp.encode() + b":" + raw
+    expected = "v0=" + hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected.encode(), headers.get("x-slack-signature", "").encode()):
+        raise HTTPException(401)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise HTTPException(400) from None
+    if not isinstance(data, dict):
+        raise HTTPException(400)
+    return data
+
+
+async def receive(request: Request):
+    raw = await request.body()
+    if len(raw) > 100000:
+        raise HTTPException(413)
+    data = decode(raw, request.headers)
+    if data.get("type") == "url_verification":
+        return {"challenge": data.get("challenge")}
+    if data.get("type") == "event_callback":
+        await run_in_threadpool(ingest, data)
+    return {"ok": True}
+
+
+def allowed(team, channel, user):
+    allowed_ids = os.getenv("SLACK_ALLOW", "").split(",")
+    return all((team, channel, user)) and f"{team}/{channel}/{user}" in allowed_ids
+
+
+def notify(db, thread, key, text):
+    db.execute("""
+        INSERT INTO outbox(id,thread,logical_key,body) VALUES (%s,%s,%s,%s)
+        ON CONFLICT (thread,logical_key) DO NOTHING
+    """, (uuid4(), thread, key, text[:3500]))
+
+
+def ingest(data):
+    event = data.get("event", {})
+    team, eid = data.get("team_id"), data.get("event_id")
+    channel, user = event.get("channel"), event.get("user")
+    if not allowed(team, channel, user) or event.get("bot_id") or event.get("subtype"):
+        return
+    kind = event.get("type")
+    if kind not in ("message", "app_mention"):
+        return
+    root = event.get("thread_ts") or event.get("ts")
+    if not root or not eid:
+        return
+    direct = event.get("channel_type") == "im"
+    if kind == "message" and not direct and not event.get("thread_ts"):
+        return
+    text = re.sub(r"^<@[^>]+>\s*", "", event.get("text", "")).strip()
+    if not text or len(text) > 8000 or "\x00" in text:
+        return
+    with connect() as db:
+        db.execute("SET LOCAL lock_timeout='1s'")
+        db.execute("SET LOCAL statement_timeout='1500ms'")
+        key = (team, channel, root)
+        db.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("/".join(key),))
+        thread = db.execute(
+            "SELECT * FROM slack_threads WHERE team=%s AND channel=%s AND root=%s",
+            key,
+        ).fetchone()
+        if thread:
+            if thread["owner_id"] != user:
+                return
+        elif kind != "app_mention" and not direct:
+            return
+        # Slack can send the same message as both a mention and a channel event.
+        for event_key in (eid, f"{channel}/{event.get('ts') or eid}"):
+            if not db.execute("INSERT INTO slack_events VALUES (%s,%s) "
+                              "ON CONFLICT DO NOTHING RETURNING event_id",
+                              (team, event_key)).fetchone():
+                return
+        if not thread:
+            tid, wid, pid = uuid4(), None, None
+            if text.startswith("plan "):
+                try:
+                    spec = Plan.model_validate_json(text[5:])
+                    pid = flow.create(db, spec, f"slack:{tid}")
+                except (ValidationError, flow.Blocked):
+                    return
+            else:
+                wid = uuid4()
+                db.execute("INSERT INTO work(id,create_key,run_id,agent) VALUES (%s,%s,%s,%s)",
+                           (wid, f"slack:{tid}", uuid4(), os.getenv("KORA_READER") or None))
+            db.execute("INSERT INTO slack_threads(id,team,channel,root,owner_id,work_id,plan_id) "
+                       "VALUES (%s,%s,%s,%s,%s,%s,%s)", (tid, *key, user, wid, pid))
+            if pid:
+                notify(db, tid, "plan", f"Plan {pid} awaits review. Reply approve 1 or cancel 1.")
+                return
+        else:
+            tid, wid, pid = thread["id"], thread["work_id"], thread["plan_id"]
+            if pid:
+                command = re.fullmatch(r"(approve|pause|resume|cancel) ([0-9]{1,9})", text)
+                if command:
+                    try:
+                        flow.decide(db, pid, int(command[2]), command[1], f"{team}/{user}")
+                    except flow.Blocked:
+                        notify(db, tid, eid, "Decision rejected. Reply status for the current revision.")
+                        return
+                report = flow.inspect(db, pid)
+                notify(db, tid, eid, f"Plan {pid} is {report['phase']}, revision {report['revision']}.")
+                return
+            if text == "status":
+                item = db.execute("SELECT hold FROM work WHERE id=%s", (wid,)).fetchone()
+                pending = db.execute("SELECT count(*) AS n FROM turns WHERE work_id=%s "
+                                     "AND reply IS NULL", (wid,)).fetchone()
+                notify(db, tid, eid, item["hold"] or f"{pending['n']} turns pending.")
+                return
+        db.execute("SELECT id FROM work WHERE id=%s FOR UPDATE", (wid,))
+        db.execute("""
+            INSERT INTO turns(work_id,position,message_key,content)
+            SELECT %s, coalesce(max(position),0)+1,
+                   CASE WHEN max(position) IS NULL THEN NULL ELSE %s END, %s
+            FROM turns WHERE work_id=%s
+        """, (wid, f"slack/{eid}", text, wid))
+        notify(db, tid, "ack/" + eid, "Request queued.")
+
+
+def collect(db):
+    for row in db.execute("""
+        SELECT s.id, t.position, t.reply FROM slack_threads s JOIN turns t ON s.work_id=t.work_id
+        WHERE t.reply IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM outbox o WHERE o.thread=s.id AND o.logical_key='turn/'||t.position
+        ) ORDER BY t.position LIMIT 50
+    """):
+        notify(db, row["id"], f"turn/{row['position']}", row["reply"])
+    for row in db.execute("""
+        SELECT s.id, h.seq, h.action, h.task, t.evidence, h.details
+        FROM slack_threads s JOIN history h ON h.plan_id=s.plan_id
+        LEFT JOIN tasks t ON t.plan_id=h.plan_id AND t.name=h.task
+        WHERE h.action IN ('done','blocked','complete','implementing','repair')
+        AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.thread=s.id AND o.logical_key='event/'||h.seq)
+        ORDER BY h.seq LIMIT 50
+    """):
+        draft = (row["evidence"] or {}).get("draft", "")
+        note = row["details"].get("reason", "")
+        notify(db, row["id"], f"event/{row['seq']}",
+               f"{row['task'] or 'Plan'} {row['action']} {draft} {note}".strip())
+
+
+def deliver(transport=None):
+    with connect() as db:
+        collect(db)
+        row = db.execute("""
+            SELECT o.*, s.team,s.channel,s.root,s.owner_id FROM outbox o
+            JOIN slack_threads s ON o.thread=s.id WHERE NOT o.sent AND o.attempts<6
+            AND o.available_at<=now() ORDER BY o.available_at, o.logical_key
+            LIMIT 1 FOR UPDATE OF o SKIP LOCKED
+        """).fetchone()
+        if not row:
+            return False
+        sent = False
+        if allowed(row["team"], row["channel"], row["owner_id"]):
+            try:
+                with httpx.Client(transport=transport, timeout=5, trust_env=False) as http:
+                    response = http.post(
+                        "https://slack.com/api/chat.postMessage",
+                        headers={"Authorization": "Bearer " + os.environ["SLACK_BOT_TOKEN"]},
+                        json={"channel": row["channel"], "thread_ts": row["root"],
+                              "client_msg_id": str(row["id"]), "text": row["body"],
+                              "mrkdwn": False, "unfurl_links": False, "unfurl_media": False},
+                    )
+                    sent = response.raise_for_status().json().get("ok") is True
+            except (httpx.HTTPError, ValueError):
+                pass
+        db.execute("UPDATE outbox SET sent=%s, attempts=attempts+1, "
+                   "available_at=now()+interval '5 seconds'*(attempts+1) WHERE id=%s",
+                   (sent, row["id"]))
+        return True
