@@ -1,0 +1,133 @@
+"""Small GitHub and GitLab clients. Always re-resolve the configured project ID."""
+
+import os
+import re
+from urllib.parse import quote
+
+import httpx
+from pydantic import Field
+from typing import Literal
+
+from .plan import Strict
+
+
+class Project(Strict):
+    provider: Literal["github", "gitlab"]
+    path: str = Field(pattern=r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$")
+    id: int = Field(gt=0)
+    base: str = Field(default="main", pattern=r"^[A-Za-z0-9_./-]+$")
+    checks: list[str] = Field(min_length=1)
+
+
+class Blocked(Exception):
+    """A safe explanation for the owner. Never include raw provider output."""
+
+
+def segment(value):
+    return quote(value, safe="")
+
+
+class Forge:
+    def __init__(self, alias, project, transport=None):
+        self.project = project
+        self.github = project.provider == "github"
+        token = os.environ[f"FORGE_TOKEN_{alias.upper().replace('-', '_')}"]
+        if not token:
+            raise Blocked("missing repository credential")
+        if any(s in (".", "..") for s in project.path.split("/")):
+            raise Blocked("invalid repository path")
+        self.http = httpx.Client(
+            base_url="https://api.github.com" if self.github else "https://gitlab.com/api/v4",
+            headers={"Authorization": f"Bearer {token}"}, timeout=15,
+            trust_env=False, transport=transport,
+        )
+        if self.github:
+            self.root = "/repos/" + project.path
+            details = self.get("")
+        else:
+            self.root = "/projects/" + segment(project.path)
+            details = self.get("")
+            self.root = "/projects/" + str(project.id)
+        full_name = details["full_name" if self.github else "path_with_namespace"]
+        if details["id"] != project.id or full_name != project.path:
+            raise Blocked("project path or identity changed")
+
+    def get(self, suffix, **params):
+        return self.http.get(self.root + suffix, params=params).raise_for_status().json()
+
+    def head(self, branch):
+        path = "/branches/" if self.github else "/repository/branches/"
+        data = self.get(path + segment(branch))
+        sha = data["commit"]["sha" if self.github else "id"]
+        if not re.fullmatch("[0-9a-f]{40,64}", sha):
+            raise Blocked("invalid branch head")
+        return sha
+
+    def contains(self, head, ancestor):
+        """Verify the writer included a prerequisite, independent of its prompt."""
+        if self.github:
+            comparison = self.get(f"/compare/{ancestor}...{head}", per_page=1)
+            return comparison["status"] in {"ahead", "identical"}
+        base = self.get("/repository/merge_base", **{"refs[]": [ancestor, head]})
+        return base["id"] == ancestor
+
+    def draft(self, branch, title, expected):
+        if not branch.startswith("factory/") or self.head(branch) != expected:
+            raise Blocked("unexpected source branch or head")
+        base = self.project.base
+        if self.github:
+            endpoint = "/pulls"
+            params = {"head": self.project.path.split("/")[0] + ":" + branch,
+                      "base": base, "state": "open"}
+            body = {"title": title, "head": branch, "base": base, "draft": True}
+        else:
+            endpoint = "/merge_requests"
+            params = {"source_branch": branch, "target_branch": base, "state": "opened"}
+            body = {"title": "Draft: " + title, "source_branch": branch, "target_branch": base}
+        existing = self.get(endpoint, **params)
+        if len(existing) > 1:
+            raise Blocked("multiple draft candidates")
+        item = existing[0] if existing else self.http.post(
+            self.root + endpoint, json=body
+        ).raise_for_status().json()
+        if self.github:
+            valid = (item["head"]["repo"]["id"] == self.project.id
+                     and item["head"]["ref"] == branch and item["base"]["ref"] == base
+                     and item["head"]["sha"] == expected)
+            url = item["html_url"]
+        else:
+            valid = (item["source_project_id"] == self.project.id
+                     and item["target_project_id"] == self.project.id
+                     and item["source_branch"] == branch and item["target_branch"] == base
+                     and item["sha"] == expected)
+            url = item["web_url"]
+        if not valid or not item.get("draft"):
+            raise Blocked("draft identity or revision mismatch")
+        return url
+
+    def checks(self, branch, sha):
+        if self.head(branch) != sha:
+            raise Blocked("head moved during checks")
+        if self.github:
+            page = self.get(f"/commits/{sha}/check-runs", per_page=100, filter="latest")
+            rows = [(r["name"], r["conclusion"]) for r in page["check_runs"]
+                    if r["head_sha"] == sha]
+        else:
+            pipelines = self.get("/pipelines", sha=sha, ref=branch, order_by="id", sort="desc")
+            if not pipelines:
+                return "waiting"
+            pipeline = pipelines[0]
+            if pipeline["sha"] != sha or pipeline["ref"] != branch:
+                raise Blocked("pipeline revision mismatch")
+            jobs = self.get(f"/pipelines/{int(pipeline['id'])}/jobs", per_page=100)
+            rows = [(r["name"], r["status"]) for r in jobs if r["commit"]["id"] == sha]
+            rows.append(("pipeline", pipeline["status"]))
+        required = set(self.project.checks)
+        if not self.github:
+            required.add("pipeline")
+        results = [status for name, status in rows if name in required]
+        if any(s in {"failure", "failed", "timed_out", "cancelled", "canceled"} for s in results):
+            return "failed"
+        if any(sum(n == check for n, _ in rows) != 1 for check in required):
+            return "waiting"
+        return "passed" if all(s == "success" for s in results) else "waiting"

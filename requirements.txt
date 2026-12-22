@@ -14,3 +14,6 @@ starlette==1.11.2
 typing-extensions==4.16.0
 typing-inspection==0.4.5
 uvicorn==0.58.0
+certifi==2026.11.20
+httpcore==1.0.9
+httpx==0.29.0
