@@ -8,11 +8,30 @@
 - [ ] Test restore, credential rotation, stopped-writer reconciliation and rollback in the target environment. Publish known limitations.
 - [ ] Protect release tags and configure required reviewers on the GitHub `release` environment before enabling publication.
 
-## Packaging
+## Rehearse without publishing
 
-Run `bash scripts/package.sh 0.1.0-ci` to package the chart and verify its checksum locally. The automated tests never publish packages. The intended publication process uses a maintainer-reviewed semantic version tag on a passing commit reachable from main. Select that tag for the manual **Publish reviewed release** workflow. Reviewers approve the release environment separately. Use a fresh version for each release.
+Run `bash tests/release.sh` from a Git checkout with Bash, Helm, jq and sha256sum. It packages a stable version and a prerelease, uses synthetic registry digests and substitutes a local recorder for the GitHub CLI. It checks the draft arguments, tag movement, version format and tampered chart rejection. The rehearsal creates no tags, uploads or releases. Both PR and main CI run it with read-only permissions.
 
-The workflow builds the runtime image with SBOM and provenance attestations, uploads a matching Helm chart and publishes a JSON bundle with the source SHA, artifact digests and chart checksum. It signs each OCI digest using GitHub Actions OIDC and verifies the signer. Check package permissions for the first release. Public source code does not set package visibility. Set each intended GHCR package to public and confirm anonymous access from a clean host.
+For just the chart, run `bash scripts/package.sh 0.1.0-alpha.1`. Verify it with `(cd dist && sha256sum --check checksums.txt)`. Use `MAJOR.MINOR.PATCH` with an optional prerelease suffix such as `-alpha.1`. Omit build metadata so the image and chart can use exactly the same OCI tag. Keep the version within 128 characters.
+
+## Set up once
+
+1. In repository settings, protect `v*` tags against unauthorized creation, deletion and updates. Restrict the `release` environment to release tags and configure required reviewers. Review the workflows and which principals can write the three GHCR packages. Leave the Actions repository variable `RELEASE_ENABLED` unset until those controls are ready. Set it to `true` when authorizing releases. Unset it to stop new runs at validation.
+2. Confirm the repository token has access to publish its packages. The signing job requests package write access and OIDC. A separate job can write a draft GitHub release and read the published chart. No personal registry token is required.
+3. Decide who will review and promote the draft. Public source does not set package visibility. Check all three package visibility settings on the first release.
+
+## Cut a version after qualification
+
+1. Choose an unused version. Select the reviewed main commit whose push CI passed. Create and push a protected tag such as `v0.1.0-alpha.1` at that commit only when ready to publish.
+2. Open **Actions → Publish reviewed release → Run workflow** and select that tag. Confirm the source SHA in the environment review. The workflow checks the tag and main CI, serializes attempts for that tag and refuses existing package versions.
+3. **Approving the environment uploads packages to GHCR.** The workflow builds the runtime image with SBOM and provenance, uploads a matching Helm chart and a JSON digest manifest, and signs and verifies all three OCI artifacts. The GitHub release remains a draft. The draft job fetches the published chart and verifies its checksum against the signed manifest before attaching the chart, `release.json` and `checksums.txt`.
+4. Review the generated notes, migration guidance, known limitations, signed digest references and prerelease flag. On a clean host verify anonymous access to all three packages and run the checks below. Download the draft assets together for `sha256sum --check checksums.txt`. Publish the GitHub draft manually only after review.
+
+## Failure and rollback
+
+If a tag moved, stop and investigate. If the registry already contains part of the version, leave the existing artifacts intact, record the failed attempt and choose a fresh version after fixing the cause. If only the draft step failed, check for a partially created draft and reconcile its assets against the verified manifest. Rerun only the failed job if the draft does not exist. Never overwrite a tag to retry.
+
+To roll back, retrieve the last approved bundle by digest and verify it below. Confirm schema compatibility and follow [database and deployment recovery](operations.md). Use the previous chart and image digest or the previously verified Helm revision. Check readiness and a test conversation before reopening intake.
 
 ## Verify before use
 

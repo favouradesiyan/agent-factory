@@ -23,7 +23,7 @@ jobs:
           done
           git diff --check HEAD^1 HEAD
       - name: Exercise release packaging without publishing
-        run: bash scripts/package.sh 0.1.0-ci
+        run: bash tests/release.sh
       - name: Test against isolated PostgreSQL
         run: make test
       - name: Start demo
