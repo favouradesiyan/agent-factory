@@ -68,7 +68,7 @@ The Kind CI job exercises a local fixture image, temporary PostgreSQL, API crede
 
 ## Qualification evidence
 
-The [combined main build](https://github.com/favouradesiyan/agent-factory/actions/runs/51093552911) at commit 9027818 passed 38 tests plus a conversation restart, a simulated dependent project handoff and Helm installation, scaling and rollback. Use the checks on each proposed release commit for its own decision.
+The [combined main build](https://github.com/favouradesiyan/agent-factory/actions/runs/51097062123) at commit a91345c passed 52 tests plus a conversation restart, simulated project handoff, operator credential rotation and Helm installation, scaling and rollback. The run exercised release packaging locally without publishing artifacts. Use the checks on each proposed release commit for its own decision.
 
 | Component | Baseline | Scope |
 | --- | --- | --- |

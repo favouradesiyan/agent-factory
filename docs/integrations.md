@@ -49,7 +49,7 @@ These example maps are synthetic. Only the worker receives repository credential
 }
 ```
 
-Serialize each inner map as a separate environment value. GitHub checks are Check Runs. GitLab checks are jobs from the latest pipeline on the specified branch and SHA. Configure trusted, unique check names and restrict who can emit them. Missing or duplicate results wait. Projects with more than 100 checks or jobs may require pagination before qualification. Review-bot comments are advisory only. The coordinator never interprets a public comment as permission to modify a repository.
+Serialize each inner map as a separate environment value. GitHub checks are Check Runs. GitLab checks are jobs from the latest pipeline on the specified branch and SHA. Configure trusted, unique check names and restrict who can emit them. Missing or duplicate results wait. The GitHub adapter reads up to 1,000 check runs, waits on inconsistent pages and checks the branch again before accepting success. GitLab projects with more than 100 jobs need separate qualification. Review-bot comments are advisory only. The coordinator never interprets a public comment as permission to modify a repository.
 
 Submit a plan with `POST /v1/factory/plans` and a fresh `Idempotency-Key`.
 

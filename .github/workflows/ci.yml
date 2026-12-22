@@ -30,6 +30,8 @@ jobs:
         run: make dev
       - name: Exercise replay and restart
         run: make smoke
+      - name: Exercise a draft against disposable Git history and a mock GitHub API
+        run: bash tests/github_delivery.sh docker compose exec -T api python
       - name: Run a dependent project handoff
         run: make project
       - name: Show diagnostics on failure

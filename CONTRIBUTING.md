@@ -6,6 +6,8 @@ Start with the [open issues](https://github.com/favouradesiyan/agent-factory/iss
 
 Run `make test` for the isolated integration suite. Run `make dev` followed by `make smoke` for the process restart test and `make project` for an approved two-task handoff. Stop the demo with `make down`. Use a Docker Compose v2 installation with support for `up --wait`. These commands work without installing Python on the host.
 
+To exercise draft recovery with disposable Git commits, run `bash tests/github_delivery.sh docker compose exec -T api python` between `make dev` and `make down`. With the project dependencies installed locally, `bash tests/github_delivery.sh python` works without Docker. The test creates two local commits in a temporary repository and uses an in-process GitHub API fixture. It needs no Git host credentials and never pushes.
+
 ## Review
 
 - Explain any change to persistence, replay, permissions or external side effects. Include an upgrade and recovery plan for schema changes.

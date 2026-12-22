@@ -100,7 +100,8 @@ def test_forge_reconciles_draft_and_checks(monkeypatch, provider, outcome):
             else:
                 data = drafts
         elif route.endswith("/check-runs"):
-            data = {"check_runs": [{"name": "test", "head_sha": sha, "conclusion": "success"}]}
+            data = {"total_count": 1, "check_runs": [{"id": 3, "status": "completed",
+                     "name": "test", "head_sha": sha, "conclusion": "success"}]}
         elif route.endswith("/pipelines"):
             data = [{"sha": sha, "id": 7, "ref": branch, "status": "success"}]
         elif route.endswith("/jobs"):
