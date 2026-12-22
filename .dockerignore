@@ -1,0 +1,7 @@
+*
+!requirements*.txt
+!agent_factory/
+!scripts/
+!tests/
+**/__pycache__/
+**/*.pyc

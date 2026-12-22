@@ -22,3 +22,15 @@ jobs:
             test -s "$file"
           done
           git diff-tree --check --root -r HEAD
+      - name: Test against isolated PostgreSQL
+        run: make test
+      - name: Start demo
+        run: make dev
+      - name: Exercise replay and restart
+        run: make smoke
+      - name: Show diagnostics on failure
+        if: failure()
+        run: docker compose logs --tail 80
+      - name: Stop demo
+        if: always()
+        run: docker compose down

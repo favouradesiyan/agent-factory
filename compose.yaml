@@ -1,0 +1,57 @@
+x-app: &app
+  build:
+    context: .
+    target: runtime
+  environment:
+    DATABASE_URL: postgresql://demo:local-only@db/demo
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: local-only
+      POSTGRES_DB: demo
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d demo"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  migrate:
+    <<: *app
+    command: python -m agent_factory.db
+    depends_on:
+      db:
+        condition: service_healthy
+  api:
+    <<: *app
+    command: python -m uvicorn agent_factory.api:app --host 0.0.0.0 --port 8000
+    ports:
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/readyz', timeout=3)"]
+      interval: 2s
+      timeout: 4s
+      retries: 20
+  worker:
+    <<: *app
+    restart: on-failure
+  tests:
+    <<: *app
+    profiles: ["test"]
+    environment:
+      DATABASE_URL: postgresql://demo:local-only@db/postgres
+    build:
+      context: .
+      target: tests
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  data:
