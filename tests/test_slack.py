@@ -177,10 +177,10 @@ def test_slack_followup_while_kora_starts(client, monkeypatch):
             body = json.loads(req.content)
             if path == "/api/v1/runs":
                 assert body["agent_type_id"] == "read-only"
-                assert body["initial_message"].endswith("] one")
+                assert body["initial_message"].endswith("]\none")
                 return httpx.Response(201, json={"id": "same-run"})
             assert path == "/api/v1/runs/same-run/messages" and state == "idle"
-            assert body["content"].endswith("] two")
+            assert body["content"].endswith("]\ntwo")
             return httpx.Response(204)
         if path.endswith("/events"):
             seq = int(req.url.params["after_seq"])
