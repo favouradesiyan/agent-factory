@@ -6,6 +6,7 @@ from time import sleep
 from .kora import Kora, advance, agents
 
 from .db import connect
+from .flow import tick
 
 
 def simulate(run_id, position, content):
@@ -18,7 +19,11 @@ def process_one():
         turn = db.execute("""
             SELECT t.work_id, w.run_id, t.position, t.content
             FROM turns t JOIN work w ON t.work_id = w.id
-            WHERE w.agent IS NULL AND w.hold IS NULL AND t.reply IS NULL AND NOT EXISTS (
+            WHERE w.agent IS NULL AND w.hold IS NULL AND t.reply IS NULL AND (w.owner_plan IS NULL OR EXISTS (
+                SELECT 1 FROM plans p WHERE p.id=w.owner_plan
+                  AND p.phase='running' AND p.deadline>now()
+            ))
+              AND NOT EXISTS (
                 SELECT 1 FROM turns earlier
                 WHERE earlier.work_id = t.work_id AND earlier.position < t.position
                   AND earlier.reply IS NULL
@@ -39,7 +44,8 @@ def process_one():
 if __name__ == "__main__":
     client = Kora(os.environ["KORA_URL"], os.environ["KORA_TOKEN"]) if agents() else None
     while True:
-        changed = process_one()
+        changed = tick()
+        changed |= process_one()
         if client:
             changed |= advance(client)
         if not changed:

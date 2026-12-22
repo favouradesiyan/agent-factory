@@ -2,7 +2,7 @@
 
 import os
 import secrets
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 import psycopg
@@ -11,7 +11,8 @@ from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from .db import connect
 from .kora import agents
-from .plan import Name
+from .plan import Name, Plan
+from . import flow
 from fastapi.responses import JSONResponse
 
 app = FastAPI(title="Agent Factory local demo")
@@ -72,7 +73,9 @@ def ready():
 
 @app.post(ROOT, status_code=202)
 def submit(body: Request, key: Key):
-    if body.agent is not None and body.agent not in agents():
+    if body.agent is not None and (
+        body.agent not in agents() or body.agent != os.getenv("KORA_READER", "reader")
+    ):
         raise HTTPException(403, "Agent not allowed")
     with connect() as db:
         work_id = uuid4()
@@ -103,7 +106,7 @@ def follow_up(work_id: UUID, body: Message, key: Key):
     with connect() as db:
         # Lock only this conversation while allocating a new turn number.
         if not db.execute(
-            "SELECT id FROM work WHERE id = %s FOR UPDATE", (work_id,)
+            "SELECT id FROM work WHERE id = %s AND owner_plan IS NULL FOR UPDATE", (work_id,)
         ).fetchone():
             raise HTTPException(404, "Unknown work")
         prior = db.execute(
@@ -145,3 +148,39 @@ def status(work_id: UUID):
             for r in rows
         ],
     }
+
+class Decision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    action: Literal["approve", "pause", "resume", "cancel"]
+    revision: int
+
+
+@app.post("/v1/factory/plans", status_code=202)
+def create_plan(body: Plan, key: Key):
+    with connect() as db:
+        try:
+            pid = flow.create(db, body, key)
+        except flow.Blocked as exc:
+            raise HTTPException(409, str(exc)) from None
+        return {"plan_id": pid, "status_url": f"/v1/factory/plans/{pid}"}
+
+
+@app.get("/v1/factory/plans/{plan_id}")
+def read_plan(plan_id: UUID):
+    with connect() as db:
+        try:
+            return flow.inspect(db, plan_id)
+        except LookupError:
+            raise HTTPException(404, "Unknown plan") from None
+
+
+@app.post("/v1/factory/plans/{plan_id}/decisions")
+def decide_plan(plan_id: UUID, body: Decision):
+    with connect() as db:
+        try:
+            flow.decide(db, plan_id, body.revision, body.action, "operator")
+            return flow.inspect(db, plan_id)
+        except LookupError:
+            raise HTTPException(404, "Unknown plan") from None
+        except flow.Blocked as exc:
+            raise HTTPException(409, str(exc)) from None

@@ -1,0 +1,265 @@
+"""Persist task transitions, budget reservations and branch ownership together."""
+
+import json
+import os
+from uuid import uuid4
+
+import httpx
+from psycopg.types.json import Jsonb
+
+from .db import connect
+from .forge import Blocked, Forge, Project
+from .kora import agents
+from .plan import Plan
+
+
+def projects():
+    config = json.loads(os.getenv("FACTORY_PROJECTS", "{}"))
+    return {k: Project.model_validate(v) for k, v in config.items()}
+
+
+def verify(plan):
+    if plan.runtime == "simulated":
+        return
+    allowed = projects()
+    roles = agents()
+    names = (plan.planner, plan.implementer, plan.reviewer)
+    if any(t.project not in allowed for t in plan.tasks):
+        raise Blocked("project is not allowed")
+    if any(not roles.get(n) for n in names) or roles[plan.reviewer] in {
+        roles[plan.planner], roles[plan.implementer]
+    }:
+        raise Blocked("agent unavailable or reviewer is not independent")
+
+
+def record(db, pid, action, task=None, **details):
+    db.execute("INSERT INTO history(plan_id,task,action,details) VALUES (%s,%s,%s,%s)",
+               (pid, task, action, Jsonb(details)))
+
+
+def create(db, plan, key):
+    verify(plan)
+    spec = plan.model_dump()
+    pid = uuid4()
+    result = db.execute(
+        "INSERT INTO plans(id,spec,request_key) VALUES (%s,%s,%s) "
+        "ON CONFLICT (request_key) DO NOTHING RETURNING id", (pid, Jsonb(spec), key)
+    ).fetchone()
+    if not result:
+        prev = db.execute("SELECT id,spec FROM plans WHERE request_key=%s", (key,)).fetchone()
+        if prev["spec"] != spec:
+            raise Blocked("plan changed on retry")
+        return prev["id"]
+    for task in plan.tasks:
+        db.execute("INSERT INTO tasks(plan_id,name) VALUES (%s,%s)", (pid, task.id))
+    record(db, pid, "submitted")
+    return pid
+
+
+def inspect(db, pid):
+    plan = db.execute("SELECT id,spec,phase,revision,runs,deadline FROM plans WHERE id=%s",
+                      (pid,)).fetchone()
+    if plan is None:
+        raise LookupError("unknown plan")
+    plan["tasks"] = db.execute(
+        "SELECT name,phase,work_id,repairs,evidence FROM tasks WHERE plan_id=%s ORDER BY name",
+        (pid,),
+    ).fetchall()
+    plan["history"] = db.execute(
+        "SELECT seq,task,action,details,recorded_at FROM history WHERE plan_id=%s ORDER BY seq",
+        (pid,),
+    ).fetchall()
+    return plan
+
+
+def decide(db, pid, revision, action, actor):
+    row = db.execute("SELECT * FROM plans WHERE id=%s FOR UPDATE", (pid,)).fetchone()
+    if not row:
+        raise LookupError("unknown plan")
+    transitions = {
+        ("awaiting_approval", "approve"): "running",
+        ("running", "pause"): "paused",
+        ("paused", "resume"): "running",
+    }
+    phase = transitions.get((row["phase"], action))
+    if action == "cancel" and row["phase"] not in {"complete", "cancelled"}:
+        phase = "cancelled"
+    if not phase or row["revision"] != revision:
+        raise Blocked("stale decision or invalid transition")
+    plan = Plan.model_validate(row["spec"])
+    if phase == "running":
+        verify(plan)
+    db.execute("""
+        UPDATE plans SET phase=%s, revision=revision+1,
+        deadline=coalesce(deadline, now() + make_interval(mins => %s)) WHERE id=%s
+    """, (phase, plan.timeout_minutes, pid))
+    record(db, pid, action, revision=revision, actor=actor)
+
+
+def dispatch(db, row, plan, task, role, prompt):
+    if row["runs"] >= plan.max_runs:
+        raise Blocked("run budget exhausted")
+    wid = uuid4()
+    db.execute(
+        "INSERT INTO work (id,create_key,run_id,agent,owner_plan) VALUES (%s,%s,%s,%s,%s)",
+        (wid, f"plan/{wid}", uuid4(), role if plan.runtime == "kora" else None, row["id"]),
+    )
+    db.execute("INSERT INTO turns(work_id,position,content) VALUES (%s,1,%s)", (wid, prompt))
+    db.execute("UPDATE plans SET runs=runs+1 WHERE id=%s", (row["id"],))
+    record(db, row["id"], "dispatch", task.id, role=role, work_id=str(wid))
+    return wid
+
+
+def update(db, pid, task, phase, evidence, wid=None, repairs=0):
+    db.execute(
+        "UPDATE tasks SET phase=%s,evidence=%s,work_id=%s,repairs=repairs+%s "
+        "WHERE plan_id=%s AND name=%s",
+        (phase, Jsonb(evidence), wid, repairs, pid, task.id),
+    )
+    record(db, pid, phase, task.id, head=evidence.get("head"))
+
+
+def result(db, wid):
+    if not wid:
+        return None
+    row = db.execute("SELECT w.hold,t.reply FROM work w JOIN turns t ON t.work_id=w.id "
+                     "WHERE w.id=%s AND t.position=1", (wid,)).fetchone()
+    if row["hold"] and row["hold"] != "reconcile dispatch":
+        raise Blocked(row["hold"])
+    return row["reply"]
+
+
+def transition(db, row, plan, task, current):
+    pid = row["id"]
+    name = task.id
+    ev = current["evidence"]
+    phase = current["phase"]
+    real = plan.runtime == "kora"
+    config = projects()[task.project] if real else None
+    identity = f"{config.provider}/{config.id}" if real else "demo/" + task.project
+    branch = f"factory/{pid.hex[:16]}-{name}"
+    context = f"Project {config.path if real else task.project}, branch {branch}. {task.request}"
+    answer = result(db, current["work_id"])
+    if current["work_id"] and not answer:
+        return False
+    if phase == "pending":
+        wid = dispatch(db, row, plan, task, plan.planner, "Plan only. Do not write. " + context)
+        update(db, pid, task, "planning", {"branch": branch, "project": identity}, wid)
+        return True
+    if ev["project"] != identity:
+        raise Blocked("project identity changed")
+    if phase in {"planning", "repair"}:
+        if phase == "planning":
+            ev["plan"] = answer[:3000]
+            ev["base"] = Forge(task.project, config).head(config.base) if real else "demo-base"
+            ev["generation"] = str(uuid4())
+            lease = db.execute(
+                "INSERT INTO writers(project,branch,generation,plan_id,task) VALUES (%s,%s,%s,%s,%s) "
+                "ON CONFLICT DO NOTHING RETURNING generation",
+                (identity, branch, ev["generation"], pid, name),
+            ).fetchone()
+            if not lease:
+                raise Blocked("branch already has a writer")
+        prompt = (context + f"\nStart at {ev.get('head', ev['base'])}. Push only {branch}. "
+                  "Run the project checks. Do not open or merge changes. "
+                  + "\nPlan: " + ev["plan"] + "\nFindings: " + ev.get("findings", ""))
+        wid = dispatch(db, row, plan, task, plan.implementer, prompt)
+        update(db, pid, task, "implementing", ev, wid)
+        return True
+    forge = Forge(task.project, config) if real else None
+    if phase == "implementing":
+        if real:
+            remote = db.execute("SELECT remote_id FROM work WHERE id=%s",
+                                (current["work_id"],)).fetchone()["remote_id"]
+            if not remote:
+                raise Blocked("unknown writer")
+            # An answer alone does not prove the writer stopped. Wait for its terminal state.
+            from .kora import Kora
+            runtime = Kora(os.environ["KORA_URL"], os.environ["KORA_TOKEN"])
+            try:
+                state = runtime.get(remote)["state"]
+            finally:
+                runtime.http.close()
+            if state in {"idle", "completing", "active"}:
+                return False
+            if state != "completed":
+                raise Blocked("writer shutdown unconfirmed")
+        head = forge.head(branch) if real else f"demo-head-{current['repairs']}"
+        if head in {ev.get("head"), ev["base"]}:
+            raise Blocked("no new commit")
+        ev.update(head=head, checks="waiting", review=None)
+        update(db, pid, task, "checking", ev)
+        return True
+    if phase == "checking":
+        if real:
+            ev["draft"] = forge.draft(branch, f"Implement {name}", ev["head"])
+            ev["checks"] = forge.checks(branch, ev["head"])
+        else:
+            ev.update(draft=f"simulated://{task.project}/{branch}", checks="passed")
+        if ev["checks"] == "waiting":
+            db.execute("UPDATE tasks SET evidence=%s WHERE plan_id=%s AND name=%s",
+                       (Jsonb(ev), pid, name))
+            return False
+        if ev["checks"] == "passed":
+            prompt = (f"Read-only review of {ev['base']}..{ev['head']}. Reply exactly APPROVE "
+                      "or return actionable findings. " + context)
+            wid = dispatch(db, row, plan, task, plan.reviewer, prompt)
+            update(db, pid, task, "reviewing", ev, wid)
+            return True
+        answer = "Fix failing CI on " + ev["head"]
+    if phase == "reviewing":
+        if real and (forge.head(config.base) != ev["base"]
+                     or forge.checks(branch, ev["head"]) != "passed"):
+            raise Blocked("base, head or checks changed during review")
+        if not real or answer.strip() == "APPROVE":
+            ev["review"] = {"agent": plan.reviewer, "head": ev["head"], "base": ev["base"]}
+            db.execute("DELETE FROM writers WHERE generation=%s AND plan_id=%s",
+                       (ev["generation"], pid))
+            update(db, pid, task, "done", ev)
+            return True
+    if current["repairs"] >= plan.max_repairs:
+        raise Blocked("repair budget exhausted")
+    ev.update(findings=answer[:2000], review=None, checks="invalidated")
+    update(db, pid, task, "repair", ev, repairs=1)
+    return True
+
+
+def tick():
+    with connect() as db:
+        row = db.execute("""
+            SELECT *, deadline <= now() AS expired FROM plans
+            WHERE phase='running' AND wake_at <= now()
+            ORDER BY wake_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+        """).fetchone()
+        if not row:
+            return False
+        pid = row["id"]
+        db.execute("UPDATE plans SET wake_at=now()+interval '1 second' WHERE id=%s", (pid,))
+        try:
+            plan = Plan.model_validate(row["spec"])
+            verify(plan)
+            if row["expired"]:
+                raise Blocked("deadline exceeded")
+            tasks = db.execute("SELECT * FROM tasks WHERE plan_id=%s", (pid,)).fetchall()
+            by_id = {task["name"]: task for task in tasks}
+            active = sum(t["phase"] not in {"pending", "done"} for t in tasks)
+            if all(t["phase"] == "done" for t in tasks):
+                db.execute("UPDATE plans SET phase='complete' WHERE id=%s", (pid,))
+                record(db, pid, "complete")
+                return True
+            for task in plan.tasks:
+                current = by_id[task.id]
+                if current["phase"] == "done":
+                    continue
+                if current["phase"] == "pending" and (
+                    active >= plan.parallelism or any(by_id[d]["phase"] != "done" for d in task.needs)
+                ):
+                    continue
+                if transition(db, row, plan, task, current):
+                    return True
+        except (Blocked, httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
+            reason = str(exc) if isinstance(exc, Blocked) else "integration needs reconciliation"
+            db.execute("UPDATE plans SET phase='blocked',revision=revision+1 WHERE id=%s", (pid,))
+            record(db, pid, "blocked", reason=reason)
+            return True
+    return False

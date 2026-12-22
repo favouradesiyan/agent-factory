@@ -72,6 +72,10 @@ def advance(client):
             FROM work w JOIN turns t ON t.work_id = w.id
             WHERE w.agent IS NOT NULL AND w.hold IS NULL AND w.poll_after <= now()
               AND t.reply IS NULL
+              AND (w.owner_plan IS NULL OR EXISTS (
+                SELECT 1 FROM plans p WHERE p.id=w.owner_plan
+                  AND p.phase='running' AND p.deadline>now()
+            ))
               AND NOT EXISTS (SELECT 1 FROM turns e WHERE e.work_id = w.id
                               AND e.position < t.position AND e.reply IS NULL)
             ORDER BY w.poll_after, t.queued_at
