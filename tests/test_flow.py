@@ -66,12 +66,14 @@ def test_budget_and_cancel(client):
 
 
 @pytest.mark.parametrize("provider", ["github", "gitlab"])
-def test_forge_reconciles_draft_and_checks(monkeypatch, provider):
+@pytest.mark.parametrize("outcome", ["ok", "lost", "unknown", "expired", "wrong_target"])
+def test_forge_reconciles_draft_and_checks(monkeypatch, provider, outcome):
     monkeypatch.setenv("FORGE_TOKEN_DEMO", "fixture")
     gh = provider == "github"
     path = "group/repo" if gh else "group/nested/repo"
     config = Project(provider=provider, id=17, path=path, checks=["test"])
-    drafts = []
+    drafts, writes = [], []
+    target_id = 33 if outcome == "wrong_target" else 17
     sha = "a" * 40
     branch = "factory/feature"
     current = [sha]
@@ -83,11 +85,18 @@ def test_forge_reconciles_draft_and_checks(monkeypatch, provider):
             data = {"commit": {"sha": current[0], "id": current[0]}}
         elif route.endswith(("/pulls", "/merge_requests")):
             if req.method == "POST":
+                writes.append(req)
+                if outcome == "expired":
+                    return httpx.Response(401)
+                if outcome == "unknown":
+                    raise httpx.ReadTimeout("no response")
                 data = {"draft": True, "head": {"repo": {"id": 17}, "ref": branch, "sha": sha},
-                        "base": {"ref": "main"}, "source_branch": branch, "target_branch": "main",
-                        "source_project_id": 17, "target_project_id": 17, "sha": sha,
+                        "base": {"ref": "main", "repo": {"id": target_id}}, "source_branch": branch, "target_branch": "main",
+                        "source_project_id": 17, "target_project_id": target_id, "sha": sha,
                         "web_url": "draft", "html_url": "draft"}
                 drafts.append(data)
+                if outcome == "lost":
+                    raise httpx.ReadTimeout("accepted before timeout")
             else:
                 data = drafts
         elif route.endswith("/check-runs"):
@@ -102,8 +111,13 @@ def test_forge_reconciles_draft_and_checks(monkeypatch, provider):
 
     transport = httpx.MockTransport(handler)
     client = Forge("demo", config, transport)
+    if outcome in ("unknown", "expired", "wrong_target"):
+        with pytest.raises(httpx.HTTPStatusError if outcome == "expired" else Blocked):
+            client.draft(branch, "change", sha)
+        assert len(writes) == 1
+        return
     assert client.draft(branch, "change", sha) == client.draft(branch, "change", sha) == "draft"
-    assert len(drafts) == 1
+    assert len(drafts) == len(writes) == 1
     assert client.checks(branch, sha) == "passed"
     current[0] = "b" * 40
     with pytest.raises(Blocked):

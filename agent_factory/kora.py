@@ -21,7 +21,8 @@ class Kora:
         self.url = url.rstrip("/") + "/api/v1/runs"
         self.http = httpx.Client(
             base_url=self.url + "/",
-            headers={"Authorization": f"Bearer {token}"},
+            # The same events endpoint defaults to an unbounded SSE stream.
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             timeout=15, transport=transport, trust_env=False,
         )
 
