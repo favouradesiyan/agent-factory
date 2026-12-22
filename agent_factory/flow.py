@@ -285,6 +285,10 @@ def transition(db, row, plan, task, current, by_id):
     if ev["project"] != identity:
         raise Blocked("project identity changed")
     if phase in {"planning", "repair"}:
+        if phase == "repair" and real and (
+            forge.head(branch) != ev["head"] or forge.head(config.base) != ev["base"]
+        ):
+            raise Blocked("base or head changed before repair")
         if phase == "planning":
             ev["plan"] = answer[:3000]
             if parents:

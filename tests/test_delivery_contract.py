@@ -8,7 +8,7 @@ from agent_factory import flow, kora
 from agent_factory.db import connect
 
 
-@pytest.mark.parametrize("scenario", ["repair", "stale", "exhausted", "ambiguous", "remapped", "changed_agent",
+@pytest.mark.parametrize("scenario", ["repair", "moved_repair", "stale", "exhausted", "ambiguous", "remapped", "changed_agent",
                                       "revoked_after_queue"])
 def test_delivery_contract(client, monkeypatch, scenario):
     monkeypatch.setenv("FACTORY_TOKEN", "test")
@@ -43,7 +43,7 @@ def test_delivery_contract(client, monkeypatch, scenario):
             response = "I produced a plan or pushed work"
             if agent == "review":
                 response = "APPROVE"
-                if scenario == "exhausted" or (scenario == "repair" and roles.count("review") == 1):
+                if scenario == "exhausted" or (scenario in ("repair", "moved_repair") and roles.count("review") == 1):
                     response = "Cover an error"
             responses[str(len(roles))] = response
             return str(len(roles))
@@ -61,6 +61,8 @@ def test_delivery_contract(client, monkeypatch, scenario):
         def head(self, branch):
             if branch == "main":
                 return "base"
+            if scenario == "moved_repair" and "review" in roles:
+                return "someone-elses-commit"
             return f"head-{roles.count('write')}"
 
         def draft(self, branch, title, head):
@@ -119,4 +121,4 @@ def test_delivery_contract(client, monkeypatch, scenario):
         assert not drafts
     else:
         assert report["phase"] == "blocked" and len(leases) == 1
-        assert roles.count("write") == (1 if scenario == "stale" else 2)
+        assert roles.count("write") == (1 if scenario in ("stale", "moved_repair") else 2)
