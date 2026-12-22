@@ -2,6 +2,10 @@
 
 Start with the [open issues](https://github.com/favouradesiyan/agent-factory/issues). Describe the behavior you want, add a failing example and keep the PR focused on one change. Include the steps you ran and their results. Use synthetic fixtures. Leave real hosts, credentials and private run logs out of code and discussions.
 
+## Development checks
+
+Run `make test` for the isolated integration suite. Run `make dev` followed by `make smoke` for the process restart test. Stop the demo with `make down`. Use a Docker Compose v2 installation with support for `up --wait`. All four commands work without installing Python on the host.
+
 ## Review
 
 - Explain any change to persistence, replay, permissions or external side effects. Include an upgrade and recovery plan for schema changes.
