@@ -146,3 +146,70 @@ def test_runtime_blocker_delivered_once(client, monkeypatch):
         slack.collect(db)
         rows = db.execute("SELECT body FROM outbox WHERE logical_key LIKE 'hold/%'").fetchall()
         assert rows == [{"body": "Request blocked. budget_exhausted"}]
+
+
+def test_slack_followup_while_kora_starts(client, monkeypatch):
+    """Exercise signed Slack intake through the Kora client and back to Slack."""
+    from agent_factory import kora
+
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", "fixture")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "fixture-token")
+    monkeypatch.setenv("SLACK_ALLOW", "T/C/U")
+    monkeypatch.setenv("KORA_READER", "reader")
+    monkeypatch.setenv("KORA_AGENTS", '{"reader":"read-only"}')
+    root = dict(channel="C", user="U", type="app_mention", text="<@bot> one", ts="1.01")
+    follow = dict(root, type="message", text="two", thread_ts="1.01", ts="1.02")
+    assert post(client, "start", root).is_success
+    state = "starting"
+    requests, messages = [], []
+
+    def serve(req):
+        path = req.url.path
+        if req.url.host == "slack.com":
+            assert path == "/api/chat.postMessage"
+            item = json.loads(req.content)
+            assert (item["channel"], item["thread_ts"]) == ("C", "1.01")
+            messages.append(item["text"])
+            return httpx.Response(200, json={"ok": True})
+        assert req.url.host == "kora.invalid"
+        if req.method == "POST":
+            requests.append(path)
+            body = json.loads(req.content)
+            if path == "/api/v1/runs":
+                assert body["agent_type_id"] == "read-only"
+                assert body["initial_message"].endswith("] one")
+                return httpx.Response(201, json={"id": "same-run"})
+            assert path == "/api/v1/runs/same-run/messages" and state == "idle"
+            assert body["content"].endswith("] two")
+            return httpx.Response(204)
+        if path.endswith("/events"):
+            seq = int(req.url.params["after_seq"])
+            events = [] if state == "starting" else [
+                {"sequence_no": seq + 1, "event_type": "message_complete",
+                 "payload": {"text": f"answer {seq + 1}"}}
+            ]
+            return httpx.Response(200, json={"events": events, "has_more": False})
+        assert path == "/api/v1/runs/same-run"
+        return httpx.Response(200, json={"id": "same-run", "agent_type_id": "read-only",
+                                         "state": state})
+
+    def step():
+        with connect() as db:
+            db.execute("UPDATE work SET poll_after=now()")
+        # Discard process state between calls to simulate worker replacement.
+        runtime = kora.Kora("https://kora.invalid", "fixture", httpx.MockTransport(serve))
+        with runtime.http:
+            return kora.advance(runtime)
+
+    assert step()
+    assert post(client, "reply", follow).is_success
+    assert post(client, "reply", follow).is_success
+    assert step() and requests == ["/api/v1/runs"]
+    state = "idle"
+    assert step() and step() and step()
+    assert not step()
+    assert requests == ["/api/v1/runs", "/api/v1/runs/same-run/messages"]
+    for _ in range(4):
+        assert slack.deliver(httpx.MockTransport(serve))
+    assert not slack.deliver(httpx.MockTransport(serve))
+    assert messages == ["Request queued.", "Request queued.", "answer 1", "answer 2"]
