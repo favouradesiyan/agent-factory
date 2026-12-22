@@ -79,12 +79,12 @@ def test_ambiguous_post_never_retries(client, monkeypatch):
 
 def test_partial_response():
     def interrupted(request):
-        return httpx.Response(200, json={"state": "idle", "events": [
+        return httpx.Response(200, json={"id": "r", "agent_type_id": "a", "state": "idle", "events": [
             {"sequence_no": 2, "event_type": "message_complete",
              "payload": {"text": "partial", "interrupted": True}}]})
 
     kora = Kora("https://example.org", "fake", httpx.MockTransport(interrupted))
-    assert kora.read("r", 1) == (2, None, "incomplete answer")
+    assert kora.read("r", 1, "a") == (2, None, "incomplete answer")
 
 
 def test_json_poll_survives_replay_and_sparse_pages(client, monkeypatch):
@@ -95,7 +95,7 @@ def test_json_poll_survives_replay_and_sparse_pages(client, monkeypatch):
         if request.method == "POST":
             return httpx.Response(201, json={"id": "reader-run"})
         if not request.url.path.endswith("/events"):
-            return httpx.Response(200, json={"state": "active"})
+            return httpx.Response(200, json={"id": "reader-run", "agent_type_id": "agent-1", "state": "active"})
         assert request.headers["accept"] == "application/json"
         cursor = int(request.url.params["after_seq"])
         cursors.append(cursor)
@@ -127,7 +127,7 @@ def test_provider_budget_stops_polling(client, monkeypatch):
         if request.method == "POST":
             return httpx.Response(201, json={"id": "limited"})
         assert request.url.path.endswith("/limited")
-        return httpx.Response(200, json={"state": "budget_exhausted"})
+        return httpx.Response(200, json={"id": "limited", "agent_type_id": "agent-1", "state": "budget_exhausted"})
 
     runtime = Kora("https://test.invalid", "fixture", httpx.MockTransport(handler))
     assert run(runtime) and run(runtime) and not run(runtime)
@@ -174,7 +174,7 @@ def test_continuation_context_is_bounded_and_valid_json():
 @pytest.mark.parametrize("case", ["starting", "wrong_agent", "wrong_run", "missing_evidence"])
 def test_followup_only_on_verified_run(client, monkeypatch, case):
     path = setup(client, monkeypatch)
-    state = "starting"
+    state = "active"
     posts = []
 
     def handler(request):
@@ -186,8 +186,8 @@ def test_followup_only_on_verified_run(client, monkeypatch, case):
                      "payload": {"text": "ready"}}
             return httpx.Response(200, json={"events": [event], "has_more": False})
         return httpx.Response(200, json={
-            "id": "other" if case == "wrong_run" else "live",
-            "agent_type_id": "other" if case == "wrong_agent" else "agent-1",
+            "id": "other" if state != "active" and case == "wrong_run" else "live",
+            "agent_type_id": "other" if state != "active" and case == "wrong_agent" else "agent-1",
             "state": state,
         })
 
@@ -195,6 +195,7 @@ def test_followup_only_on_verified_run(client, monkeypatch, case):
     assert run(runtime)
     assert client.post(path + "/messages", json={"content": "follow"}).is_success
     assert run(runtime)
+    state = "starting"
     if case == "missing_evidence":
         state = "completed"
         with connect() as db:
@@ -220,3 +221,14 @@ def test_rejected_dispatch_reports_access_failure(client, monkeypatch, status):
                    httpx.MockTransport(lambda req: httpx.Response(status, text="private detail")))
     assert run(runtime) and not run(runtime)
     assert client.get(path).json()["hold"] == "Kora access denied"
+
+
+@pytest.mark.parametrize("identity", [{"id": "another", "agent_type_id": "a"},
+                                      {"id": "r", "agent_type_id": "another"}, {}])
+def test_unverified_run_does_not_read_events(identity):
+    def handler(req):
+        assert req.url.path == "/api/v1/runs/r"
+        return httpx.Response(200, json={**identity, "state": "idle"})
+
+    runtime = Kora("https://test.invalid", "fixture", httpx.MockTransport(handler))
+    assert runtime.read("r", 17, "a") == (17, None, "run identity mismatch")

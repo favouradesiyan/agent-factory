@@ -63,7 +63,7 @@ def test_upgrade_poll_and_continue(database, monkeypatch):
         }
 
     class Runtime:
-        def read(self, run, cursor):
+        def read(self, run, cursor, agent):
             assert (run, cursor) == ("pending", 7)
             return 8, "recovered", None
 

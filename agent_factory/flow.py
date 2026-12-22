@@ -214,15 +214,19 @@ def verify_parents(forge, parents, head=None):
 
 def writer_stopped(db, pid, name, work_id, ev):
     """Only close an idle plan writer whose answer was already recorded."""
-    from .kora import Kora
+    from .kora import Kora, matches_run
 
-    remote = db.execute("SELECT remote_id FROM work WHERE id=%s AND owner_plan=%s",
-                        (work_id, pid)).fetchone()["remote_id"]
-    if not remote:
+    writer = db.execute("SELECT remote_id,agent_type FROM work WHERE id=%s AND owner_plan=%s",
+                        (work_id, pid)).fetchone()
+    if not writer or not writer["remote_id"]:
         raise Blocked("unknown writer")
+    remote = writer["remote_id"]
     runtime = Kora(os.environ["KORA_URL"], os.environ["KORA_TOKEN"])
     try:
-        state = runtime.get(remote)["state"]
+        observed = runtime.get(remote)
+        if not matches_run(observed, remote, writer["agent_type"]):
+            raise Blocked("writer identity changed")
+        state = observed["state"]
         if state == "completed":
             return True
         if state == "terminated" and ev.get("stop_requested") == remote:

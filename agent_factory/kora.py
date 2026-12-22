@@ -15,6 +15,11 @@ def agents():
     return json.loads(os.getenv("KORA_AGENTS", "{}"))
 
 
+def matches_run(remote, run, agent):
+    return (isinstance(remote, dict) and remote.get("id") == run
+            and bool(agent) and remote.get("agent_type_id") == agent)
+
+
 class Kora:
     def __init__(self, url, token, transport=None):
         if not url.startswith("https://") or not token:
@@ -56,9 +61,12 @@ class Kora:
         """Request closure. The coordinator still has to confirm the terminal state."""
         self.http.delete(run).raise_for_status()
 
-    def read(self, run, cursor):
+    def read(self, run, cursor, agent):
         """Return the next completed assistant turn. Never expose reasoning or tool logs."""
-        state = self.get(run)["state"]
+        remote = self.get(run)
+        if not matches_run(remote, run, agent):
+            return cursor, None, "run identity mismatch"
+        state = remote["state"]
         if state in {"failed", "terminated", "budget_exhausted"}:
             return cursor, None, state
         page = self.get(f"{run}/events", after_seq=cursor, limit=100)
@@ -127,7 +135,7 @@ def advance(client):
             return True
         if job["sent_at"]:
             try:
-                seq, answer, hold = client.read(run, job["cursor_seq"])
+                seq, answer, hold = client.read(run, job["cursor_seq"], agent)
             except (httpx.TimeoutException, httpx.NetworkError):
                 return True
             except (httpx.HTTPError, KeyError, ValueError, TypeError):
@@ -165,10 +173,10 @@ def advance(client):
             try:
                 remote = client.get(run)
                 state = remote["state"]
-            except (httpx.HTTPError, KeyError, ValueError):
+            except (httpx.HTTPError, KeyError, ValueError, TypeError):
                 db.execute("UPDATE work SET hold='state check failed' WHERE id=%s", (wid,))
                 return True
-            if remote.get("id") != run or remote.get("agent_type_id") != agent:
+            if not matches_run(remote, run, agent):
                 db.execute("UPDATE work SET hold='run identity mismatch' WHERE id=%s", (wid,))
                 return True
             if state in {"starting", "pending", "active", "completing"}:

@@ -32,7 +32,7 @@ def test_ancestry_uses_exact_shas(host, monkeypatch):
     assert not forge.contains(head, "c" * 40)
 
 
-@pytest.mark.parametrize("outcome", ["success", "moved", "omitted", "external", "lost"])
+@pytest.mark.parametrize("outcome", ["success", "moved", "omitted", "external", "lost", "wrong_writer"])
 def test_idle_writer_and_unmerged_dependency(client, monkeypatch, outcome):
     monkeypatch.setenv("FACTORY_TOKEN", "fixture")
     monkeypatch.setenv("KORA_URL", "https://test.invalid")
@@ -65,7 +65,8 @@ def test_idle_writer_and_unmerged_dependency(client, monkeypatch, outcome):
         count = calls.count((run, "GET"))
         # The first poll after acknowledgement still sees idle.
         state = "terminated" if outcome == "external" or count >= 3 else "idle"
-        return httpx.Response(200, json={"state": state})
+        agent = "r" if outcome == "wrong_writer" else "w"
+        return httpx.Response(200, json={"state": state, "agent_type_id": agent, "id": run})
 
     original = kora.Kora
     monkeypatch.setattr(kora, "Kora", lambda url, token: original(
@@ -112,7 +113,7 @@ def test_idle_writer_and_unmerged_dependency(client, monkeypatch, outcome):
             branches[drafts[0][0]] = "new-sha"
     result = client.get(path).json()
     assert result["phase"] == ("complete" if outcome == "success" else "blocked")
-    if outcome == "external":
+    if outcome in ("external", "wrong_writer"):
         assert not drafts and calls == [("schema", "GET")]
     elif outcome == "lost":
         assert not drafts and calls.count(("schema", "DELETE")) == 1
