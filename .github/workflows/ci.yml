@@ -21,7 +21,7 @@ jobs:
           for file in README.md LICENSE CONTRIBUTING.md SECURITY.md docs/architecture.md; do
             test -s "$file"
           done
-          git diff-tree --check --root -r HEAD
+          git diff --check HEAD^1 HEAD
       - name: Test against isolated PostgreSQL
         run: make test
       - name: Start demo
