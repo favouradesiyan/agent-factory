@@ -32,6 +32,10 @@ Pause intake and stop old API and worker replicas before migrating. Back up Post
 
 The migration preserves run IDs, event cursors and uncertain-dispatch holds. It clears the old deadline message only on unbound work without an overdue pending turn. Leave genuine timeouts and other holds for operator investigation.
 
+## Notification ordering on upgrade
+
+Migration 007 adds a sequence to the notification outbox. Drain pending Slack messages before upgrading if their original order matters. Historical retry timestamps cannot reconstruct that order. The migration takes a table lock, so schedule it outside peak delivery. New messages wait behind earlier retries in the same thread. After six failed attempts the failed notification remains available for investigation and subsequent messages can proceed. Other threads progress independently.
+
 ## Diagnose a stalled project
 
 Read the plan status, revision, history, work ID, outstanding writer generation and evidence. Investigate using protected database access. These example queries omit user text and tokens.
@@ -60,4 +64,18 @@ For an abandoned plan, cancel dispatch and keep its history. Resolve active runs
 
 Save the exact chart archive, image digest and configuration. Drain ongoing writes and take a tested database backup. Inspect migrations for compatibility before upgrading. Use `helm history factory -n agents` to find the previous revision and `helm rollback factory REVISION -n agents --wait` for a compatible downgrade. Helm cannot undo database changes. Restore to an isolated database and reconcile external changes before reconnecting if the schema cannot be downgraded.
 
-The Kind CI job exercises a local fixture image, temporary PostgreSQL, one authenticated request, a scale change and rollback. Hosted charts, identity integration, live provider billing, database recovery from backup and real repository permissions require environment-specific acceptance.
+The Kind CI job exercises a local fixture image, temporary PostgreSQL, API credential rotation during a conversation, a scale change and rollback. Hosted charts, identity integration, live provider billing, database recovery from backup and real repository permissions require environment-specific acceptance.
+
+## Qualification evidence
+
+The [combined main build](https://github.com/favouradesiyan/agent-factory/actions/runs/51093552911) at commit 9027818 passed 38 tests plus a conversation restart, a simulated dependent project handoff and Helm installation, scaling and rollback. Use the checks on each proposed release commit for its own decision.
+
+| Component | Baseline | Scope |
+| --- | --- | --- |
+| API and worker | Python 3.13, FastAPI 0.168.4, psycopg 3.3.10 | Compose and isolated PostgreSQL 17 |
+| Cluster | Kind 0.33.0, Kubernetes 1.37.0 | Disposable CI cluster, fixture image and pre-created Secrets |
+| Kora | Agent routes at v0.14.0-rc.16 | Recorded event polling and run lifecycle with mock HTTP responses |
+| Slack | Events API and chat.postMessage | Synthetic signed events and mocked delivery |
+| GitHub.com and GitLab.com | REST and GitLab API v4 | Synthetic repositories, checks, drafts and review evidence |
+
+This evidence qualifies the developer preview for isolated testing. It does not cover a real workspace, model billing, hosted package visibility, production storage or rollback across an incompatible schema. Complete these checks separately before claiming support for a live installation.

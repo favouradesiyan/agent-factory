@@ -218,6 +218,14 @@ def ingest(data):
 def collect(db):
     propose(db)
     for row in db.execute("""
+        SELECT s.id, w.hold FROM slack_threads s JOIN work w ON s.work_id=w.id
+        WHERE w.hold IS NOT NULL AND w.hold <> 'reconcile dispatch'
+        AND NOT EXISTS (
+          SELECT 1 FROM outbox o WHERE o.thread=s.id AND o.logical_key='hold/'||w.hold
+        ) LIMIT 50
+    """):
+        notify(db, row["id"], "hold/" + row["hold"], "Request blocked. " + row["hold"])
+    for row in db.execute("""
         SELECT s.id, t.position, t.reply FROM slack_threads s JOIN turns t ON s.work_id=t.work_id
         WHERE s.brief_projects IS NULL AND t.reply IS NOT NULL AND NOT EXISTS (
           SELECT 1 FROM outbox o WHERE o.thread=s.id AND o.logical_key='turn/'||t.position
@@ -244,7 +252,12 @@ def deliver(transport=None):
         row = db.execute("""
             SELECT o.*, s.team,s.channel,s.root,s.owner_id FROM outbox o
             JOIN slack_threads s ON o.thread=s.id WHERE NOT o.sent AND o.attempts<6
-            AND o.available_at<=now() ORDER BY o.available_at, o.logical_key
+            AND o.available_at<=now()
+            AND NOT EXISTS (
+              SELECT 1 FROM outbox earlier WHERE earlier.thread=o.thread
+              AND NOT earlier.sent AND earlier.attempts<6 AND earlier.enqueue_seq<o.enqueue_seq
+            )
+            ORDER BY o.available_at, o.enqueue_seq
             LIMIT 1 FOR UPDATE OF o SKIP LOCKED
         """).fetchone()
         if not row:

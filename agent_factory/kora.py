@@ -21,7 +21,8 @@ class Kora:
         self.url = url.rstrip("/") + "/api/v1/runs"
         self.http = httpx.Client(
             base_url=self.url + "/",
-            headers={"Authorization": f"Bearer {token}"},
+            # The same events endpoint defaults to an unbounded SSE stream.
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
             timeout=15, transport=transport, trust_env=False,
         )
 
@@ -70,7 +71,7 @@ def advance(client):
     """Perform one poll or a single dispatch. A crash during POST leaves a durable hold."""
     with connect() as db:
         job = db.execute("""
-            SELECT w.id, w.agent, w.agent_type, w.remote_id, w.cursor_seq, t.position,
+            SELECT w.id, w.owner_plan, w.agent, w.agent_type, w.remote_id, w.cursor_seq, t.position,
                    t.content, t.attempt, t.sent_at,
                    t.sent_at < now() - interval '30 minutes' AS overdue
             FROM work w JOIN turns t ON t.work_id = w.id
@@ -112,6 +113,23 @@ def advance(client):
                 db.execute("UPDATE turns SET reply=%s WHERE work_id=%s AND position=%s",
                            (answer, wid, pos))
             return True
+        if job["owner_plan"]:
+            # A different worker may have scheduled this turn before a grant changed.
+            # Serialize the dispatch reservation with owner decisions on the same plan.
+            from .flow import Blocked, check_policy
+            from .plan import Plan
+
+            owner = db.execute("""
+                SELECT spec,policy FROM plans WHERE id=%s AND phase='running'
+                AND deadline > clock_timestamp() FOR UPDATE SKIP LOCKED
+            """, (job["owner_plan"],)).fetchone()
+            if not owner:
+                return False
+            try:
+                check_policy(owner, Plan.model_validate(owner["spec"]))
+            except (Blocked, KeyError, ValueError, TypeError):
+                db.execute("UPDATE work SET hold='plan authorization changed' WHERE id=%s", (wid,))
+                return True
         prompt = job["content"]
         if run:
             try:

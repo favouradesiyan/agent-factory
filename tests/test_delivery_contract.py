@@ -8,7 +8,8 @@ from agent_factory import flow, kora
 from agent_factory.db import connect
 
 
-@pytest.mark.parametrize("scenario", ["repair", "stale", "exhausted", "ambiguous", "remapped", "changed_agent"])
+@pytest.mark.parametrize("scenario", ["repair", "stale", "exhausted", "ambiguous", "remapped", "changed_agent",
+                                      "revoked_after_queue"])
 def test_delivery_contract(client, monkeypatch, scenario):
     monkeypatch.setenv("FACTORY_TOKEN", "test")
     monkeypatch.setenv("KORA_TOKEN", "fake")
@@ -79,6 +80,13 @@ def test_delivery_contract(client, monkeypatch, scenario):
     ]}
     url = client.post("/v1/factory/plans", json=spec).json()["status_url"]
     assert client.post(url + "/decisions", json={"action": "approve", "revision": 1}).is_success
+    if scenario == "revoked_after_queue":
+        assert flow.tick()  # planner is queued but has not been sent
+        monkeypatch.setenv("FACTORY_ROLES", "{}")
+        assert kora.advance(Runtime())
+        with connect() as db:
+            work = db.execute("SELECT hold FROM work").fetchone()
+            assert work["hold"] == "plan authorization changed"
     if scenario == "remapped":
         import os
         config = json.loads(os.environ["FACTORY_PROJECTS"])
@@ -103,7 +111,7 @@ def test_delivery_contract(client, monkeypatch, scenario):
         for task in report["tasks"]:
             ev = task["evidence"]
             assert ev["review"]["head"] == drafts[ev["branch"]]
-    elif scenario in ("remapped", "changed_agent"):
+    elif scenario in ("remapped", "changed_agent", "revoked_after_queue"):
         assert report["phase"] == "blocked"
         assert not roles and not drafts and not leases
     elif scenario == "ambiguous":

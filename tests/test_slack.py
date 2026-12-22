@@ -100,3 +100,49 @@ def test_planner_proposal_cannot_expand_scope(client, monkeypatch):
         assert rows[0]["spec"]["tasks"][0]["project"] == "api"
         assert db.execute("SELECT count(*) AS n FROM writers").fetchone()["n"] == 0
         assert db.execute("SELECT body FROM outbox WHERE logical_key='invalid'").fetchone()
+
+
+def test_retry_preserves_thread_order_and_other_threads_progress(client, monkeypatch):
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", "fixture")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "fixture-token")
+    monkeypatch.setenv("SLACK_ALLOW", "T/D/U")
+    for idx in (1, 2):
+        event = dict(channel="D", user="U", type="message", text=f"question {idx}",
+                     ts=f"{idx}.1", channel_type="im")
+        assert post(client, str(idx), event).is_success
+        assert worker.process_one()
+    sent = []
+
+    def handler(request):
+        sent.append(json.loads(request.content))
+        if len(sent) == 1:
+            return httpx.Response(429)
+        return httpx.Response(200, json={"ok": True})
+
+    transport = httpx.MockTransport(handler)
+    for _ in range(3):
+        assert slack.deliver(transport)
+    assert not slack.deliver(transport)
+    assert [item["thread_ts"] for item in sent] == ["1.1", "2.1", "2.1"]
+    assert sent[-1]["text"].endswith("question 2")
+    with connect() as db:
+        db.execute("UPDATE outbox SET available_at=now() WHERE NOT sent")
+    assert slack.deliver(transport) and slack.deliver(transport)
+    assert sent[3] == sent[0]
+    assert sent[4]["thread_ts"] == "1.1" and sent[4]["text"].endswith("question 1")
+
+
+def test_runtime_blocker_delivered_once(client, monkeypatch):
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", "fixture")
+    monkeypatch.setenv("SLACK_ALLOW", "T/D/U")
+    event = dict(channel="D", user="U", type="message", text="hello",
+                 ts="1.1", channel_type="im")
+    post(client, "1", event)
+    with connect() as db:
+        db.execute("UPDATE work SET hold='reconcile dispatch'")
+        slack.collect(db)
+        db.execute("UPDATE work SET hold='budget_exhausted'")
+        slack.collect(db)
+        slack.collect(db)
+        rows = db.execute("SELECT body FROM outbox WHERE logical_key LIKE 'hold/%'").fetchall()
+        assert rows == [{"body": "Request blocked. budget_exhausted"}]

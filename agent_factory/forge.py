@@ -85,13 +85,23 @@ class Forge:
             params = {"source_branch": branch, "target_branch": base, "state": "opened"}
             body = {"title": "Draft: " + title, "source_branch": branch, "target_branch": base}
         existing = self.get(endpoint, **params)
-        if len(existing) > 1:
-            raise Blocked("multiple draft candidates")
-        item = existing[0] if existing else self.http.post(
-            self.root + endpoint, json=body
-        ).raise_for_status().json()
+        if not existing:
+            try:
+                response = self.http.post(self.root + endpoint, json=body)
+                response.raise_for_status()
+                existing = [response.json()]
+            except (httpx.TransportError, httpx.HTTPStatusError, ValueError) as error:
+                if isinstance(error, httpx.HTTPStatusError) and error.response.status_code < 500:
+                    raise
+                # The server may have committed the draft before losing its response.
+                # Reconcile with a read only. Never replay the POST on uncertainty.
+                existing = self.get(endpoint, **params)
+        if len(existing) != 1:
+            raise Blocked("draft publication needs reconciliation")
+        item = existing[0]
         if self.github:
             valid = (item["head"]["repo"]["id"] == self.project.id
+                     and item["base"]["repo"]["id"] == self.project.id
                      and item["head"]["ref"] == branch and item["base"]["ref"] == base
                      and item["head"]["sha"] == expected)
             url = item["html_url"]

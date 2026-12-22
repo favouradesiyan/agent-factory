@@ -74,3 +74,76 @@ def test_partial_response():
 
     kora = Kora("https://example.org", "fake", httpx.MockTransport(interrupted))
     assert kora.read("r", 1) == (2, None, "incomplete answer")
+
+
+def test_json_poll_survives_replay_and_sparse_pages(client, monkeypatch):
+    path = setup(client, monkeypatch)
+    cursors = []
+
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": "reader-run"})
+        if not request.url.path.endswith("/events"):
+            return httpx.Response(200, json={"state": "active"})
+        assert request.headers["accept"] == "application/json"
+        cursor = int(request.url.params["after_seq"])
+        cursors.append(cursor)
+        if len(cursors) == 1:
+            data = [{"sequence_no": 7, "event_type": "run_state"}]
+        elif len(cursors) == 2:
+            raise httpx.ReadTimeout("page interrupted")
+        else:
+            data = [{"sequence_no": 7, "event_type": "message_complete",
+                     "payload": {"text": "duplicate"}},
+                    {"sequence_no": 11, "event_type": "message_complete",
+                     "payload": {"text": "answer"}}]
+        return httpx.Response(200, json={"events": data, "has_more": len(cursors) == 1})
+
+    transport = httpx.MockTransport(handler)
+    for _ in range(4):
+        # Each worker must recover the persisted cursor independently.
+        runtime = Kora("https://test.invalid", "fixture", transport)
+        assert run(runtime)
+        runtime.http.close()
+    assert cursors == [0, 7, 7]
+    assert client.get(path).json()["turns"][0]["reply"] == "answer"
+
+
+def test_provider_budget_stops_polling(client, monkeypatch):
+    path = setup(client, monkeypatch)
+
+    def handler(request):
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": "limited"})
+        assert request.url.path.endswith("/limited")
+        return httpx.Response(200, json={"state": "budget_exhausted"})
+
+    runtime = Kora("https://test.invalid", "fixture", httpx.MockTransport(handler))
+    assert run(runtime) and run(runtime) and not run(runtime)
+    assert client.get(path).json()["hold"] == "budget_exhausted"
+
+
+def test_concurrent_worker_cannot_replace_pending_dispatch(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    path = setup(client, monkeypatch)
+    received, release = Event(), Event()
+
+    def pending(request):
+        assert request.method == "POST"
+        received.set()
+        assert release.wait(timeout=10)
+        return httpx.Response(201, json={"id": "one-run"})
+
+    runtime = Kora("https://test.invalid", "fixture", httpx.MockTransport(pending))
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(run, runtime)
+        try:
+            assert received.wait(timeout=5)
+            assert not run(runtime)
+            assert client.get(path).json()["hold"] == "reconcile dispatch"
+        finally:
+            release.set()
+        assert first.result(timeout=5)
+    assert client.get(path).json()["remote_id"] == "one-run"

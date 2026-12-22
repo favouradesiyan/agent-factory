@@ -32,11 +32,11 @@ The client targets the [Kora agent routes](https://github.com/runkora/kora/blob/
 3. Confirm a reply and follow-up with a disposable project. Check that prohibited tools fail. For projects configure separate planner, writer and reviewer agents. Their Kora grants must enforce read-only review and writer isolation. Distinct agent IDs alone cannot guarantee different underlying models.
 4. Apply provider spend limits in Kora. The factory separately limits reserved role runs, concurrent tasks, per-task repairs and project duration. After a plan writer returns its answer and becomes idle, the coordinator requests termination and checks the same run again before inspecting its branch. A natural completion also qualifies. An unexpected termination or uncertain shutdown blocks the task. Ordinary chat sessions remain available for follow-ups. An answer alone never establishes that a writer stopped.
 
-The worker polls saved events by sequence number. This path does not require a tenant-wide event stream. It ignores partial answers, thinking and tool payloads. An expired chat can start a successor using the previous exchange, bounded to 4,000 characters. Use one controller per run. The worker stores an attempt ID before each send. A lost response leaves a reconciliation hold. See [recovery](operations.md).
+The worker explicitly requests JSON pages of recorded events by sequence number. Kora otherwise opens an event stream. After a timeout it polls from the saved cursor. Sequence numbers may be sparse. This path does not require a tenant-wide event stream. It ignores partial answers, thinking and tool payloads. An expired chat can start a successor using the previous exchange, bounded to 4,000 characters. Use one controller per run. The worker stores an attempt ID before each send. A lost response leaves a reconciliation hold. See [recovery](operations.md).
 
 ## Project configuration
 
-These example maps are synthetic. Only the worker receives repository credentials. The Git host client currently supports GitHub.com and GitLab.com. The Kora writer must have its own narrowly scoped repository access. Protect default branches and CI secrets at the Git host.
+These example maps are synthetic. Only the worker receives repository credentials. The Git host client currently supports GitHub.com and GitLab.com. If draft creation loses its response, it looks up the source and target once and accepts only a single matching draft with the expected repository and commit. Uncertain outcomes block the plan. The Kora writer must have its own narrowly scoped repository access. Protect default branches and CI secrets at the Git host.
 
 ```json
 {
