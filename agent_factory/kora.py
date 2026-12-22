@@ -38,6 +38,10 @@ class Kora:
     def send(self, run, prompt):
         self.http.post(f"{run}/messages", json={"content": prompt}).raise_for_status()
 
+    def terminate(self, run):
+        """Request closure. The coordinator still has to confirm the terminal state."""
+        self.http.delete(run).raise_for_status()
+
     def read(self, run, cursor):
         """Return the next completed assistant turn. Never expose reasoning or tool logs."""
         state = self.get(run)["state"]
