@@ -1,0 +1,21 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "af.name" . }}-migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 150
+  template:
+    spec:
+      restartPolicy: Never
+      {{- include "af.pod" . | nindent 6 }}
+      containers:
+        - name: migrate
+          {{- include "af.container" . | nindent 10 }}
+          command: ["python","-m","agent_factory.db"]
+          envFrom:
+            - secretRef:
+                name: {{ required "set secrets.migrationExistingSecret" .Values.secrets.migrationExistingSecret | quote }}

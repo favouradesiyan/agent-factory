@@ -2,6 +2,7 @@
 
 import os
 from time import sleep
+from pathlib import Path
 
 from .kora import Kora, advance, agents
 
@@ -45,6 +46,7 @@ def process_one():
 if __name__ == "__main__":
     client = Kora(os.environ["KORA_URL"], os.environ["KORA_TOKEN"]) if agents() else None
     while True:
+        Path("/tmp/heartbeat").touch()
         changed = tick()
         changed |= process_one()
         if client:

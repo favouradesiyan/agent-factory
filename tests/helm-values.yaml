@@ -1,0 +1,5 @@
+localFixture: true
+secrets:
+  apiExistingSecret: test-api
+  workerExistingSecret: test-worker
+  migrationExistingSecret: test-migrate

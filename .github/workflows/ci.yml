@@ -34,3 +34,22 @@ jobs:
       - name: Stop demo
         if: always()
         run: docker compose down
+
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: helm lint charts/agent-factory -f tests/helm-values.yaml
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: factory-ci
+      - name: Install, exercise and roll back the chart
+        run: bash scripts/kind-smoke.sh
+      - name: Diagnose cluster failure
+        if: failure()
+        run: |
+          kubectl get pods
+          kubectl get events --sort-by=.metadata.creationTimestamp | tail -40

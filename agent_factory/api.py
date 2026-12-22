@@ -47,7 +47,7 @@ def replay(work_id, turn, content):
 async def require_operator(request, call_next):
     if request.url.path not in {"/livez", "/readyz", "/hooks/slack/events"}:
         token = os.getenv("FACTORY_TOKEN", "")
-        if token or agents() or os.getenv("SLACK_SIGNING_SECRET"):
+        if "FACTORY_TOKEN" in os.environ or agents() or os.getenv("SLACK_SIGNING_SECRET"):
             actual = request.headers.get("authorization", "").encode()
             if not token or not secrets.compare_digest(actual, ("Bearer " + token).encode()):
                 return JSONResponse({"detail": "Operator authorization required"}, status_code=401)
