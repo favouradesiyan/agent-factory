@@ -151,13 +151,13 @@ class Forge:
         required = set(self.project.checks)
         if not self.github:
             required.add("pipeline")
-        results = [status for name, status in rows if name in required]
-        if any(s in {"failure", "failed", "timed_out", "cancelled", "canceled"} for s in results):
-            return "failed"
         if any(sum(n == check for n, _ in rows) != 1 for check in required):
             return "waiting"
-        if not all(s == "success" for s in results):
+        results = [status for name, status in rows if name in required]
+        failed = any(s in {"failure", "failed", "timed_out", "cancelled", "canceled"}
+                     for s in results)
+        if not failed and not all(s == "success" for s in results):
             return "waiting"
         if self.head(branch) != sha:
             raise Blocked("head moved during checks")
-        return "passed"
+        return "failed" if failed else "passed"

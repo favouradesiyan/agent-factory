@@ -45,9 +45,11 @@ def serve(request):
         rows[-1]["name"] = "unit"
         if mode == "stale":
             rows[-1]["head_sha"] = base
-        if mode == "duplicate":
+        if mode in {"duplicate", "duplicate_failure"}:
             rows[0]["name"] = "unit"
-        if mode == "moved" and page == 2:
+        if mode in {"duplicate_failure", "failed", "moved_failure"}:
+            rows[-1]["conclusion"] = "failure"
+        if mode in {"moved", "moved_failure"} and page == 2:
             revision = base
         data = {"total_count": len(rows), "check_runs": rows[100*(page-1):100*page]}
     else:
@@ -61,15 +63,19 @@ repo = Forge("app", config, httpx.MockTransport(serve))
 assert repo.draft(branch, "Enable readiness", head) == "https://example.invalid/pull/1"
 assert repo.draft(branch, "Enable readiness", head) == drafts[0]["html_url"]
 assert len(drafts) == 1
-for mode in ("stale", "duplicate", "success"):
+for mode, expected in [
+    ("stale", "waiting"), ("duplicate", "waiting"), ("duplicate_failure", "waiting"),
+    ("success", "passed"), ("failed", "failed"),
+]:
     pages.clear()
-    assert repo.checks(branch, head) == ("passed" if mode == "success" else "waiting")
+    assert repo.checks(branch, head) == expected, mode
     assert pages == [1, 2]
-mode = "moved"
-try:
-    repo.checks(branch, head)
-except Blocked as exc:
-    assert "head moved" in str(exc)
-else:
-    raise AssertionError("changed head accepted")
+for mode in ("moved", "moved_failure"):
+    revision = head
+    try:
+        repo.checks(branch, head)
+    except Blocked as exc:
+        assert "head moved" in str(exc)
+    else:
+        raise AssertionError("changed head accepted")
 print("One draft recovered. Stale, duplicate and moved revisions rejected.")
