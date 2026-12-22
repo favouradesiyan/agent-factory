@@ -92,7 +92,12 @@ def advance(client):
         db.execute("UPDATE work SET poll_after = now() + interval '2 seconds' WHERE id=%s", (wid,))
         agent = agents().get(job["agent"])
         if not agent or agent != job["agent_type"] or job["overdue"]:
-            reason = "run deadline exceeded" if agent else "agent no longer allowed"
+            if not job["agent_type"]:
+                reason = "historical binding required"
+            elif not agent or agent != job["agent_type"]:
+                reason = "agent no longer allowed"
+            else:
+                reason = "run deadline exceeded"
             db.execute("UPDATE work SET hold=%s WHERE id=%s", (reason, wid))
             return True
         if job["sent_at"]:

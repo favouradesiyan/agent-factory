@@ -21,6 +21,17 @@ The migration Job is a pre-install and pre-upgrade hook. It takes a PostgreSQL a
 
 Check `/livez` and `/readyz`, then make a request with the operator bearer token. The worker writes its heartbeat in `/tmp`. Inspect job and pod events, restarts and database availability if progress stops. Never post raw environments or conversation contents in a public issue.
 
+## Upgrade from a database without frozen bindings
+
+Pause intake and stop old API and worker replicas before migrating. Back up PostgreSQL and retain the **old** deployment configuration. A fresh install or an already bound database needs no additional settings.
+
+1. For legacy conversations, set `LEGACY_KORA_AGENTS` in the migration Job Secret to the previous deployment's JSON map of agent aliases to type IDs. Verify these IDs against historical runs. Never substitute a new mapping for an unverified old one.
+2. For running, paused or unapproved Kora plans, also set `LEGACY_FACTORY_PROJECTS` to the previous deployment's JSON project configuration. Use the same structure as `FACTORY_PROJECTS`. No Kora or repository API tokens are needed.
+3. Run the normal migration Job or `python -m agent_factory.db` against the backed-up deployment database. Missing historical entries abort the transaction. Correct the snapshot and rerun. If an alias was reused for multiple historical IDs, keep the affected deployment paused until the per-run identities have been reconciled. A single alias map cannot disambiguate them.
+4. Verify that `SELECT count(*) FROM work WHERE agent IS NOT NULL AND agent_type IS NULL` returns zero. Remove the temporary migration settings and start the new processes. Rerunning the migration does not replace recorded bindings. A runtime mapping change blocks work pending review.
+
+The migration preserves run IDs, event cursors and uncertain-dispatch holds. It clears the old deadline message only on unbound work without an overdue pending turn. Leave genuine timeouts and other holds for operator investigation.
+
 ## Diagnose a stalled project
 
 Read the plan status, revision, history, work ID, outstanding writer generation and evidence. Investigate using protected database access. These example queries omit user text and tokens.

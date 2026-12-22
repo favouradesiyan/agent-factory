@@ -6,6 +6,8 @@ from pathlib import Path
 import psycopg
 from psycopg.rows import dict_row
 
+from .legacy import restore_bindings
+
 
 def connect():
     return psycopg.connect(
@@ -18,6 +20,7 @@ def migrate():
         db.execute("SELECT pg_advisory_xact_lock(712011)")
         for script in sorted(Path(__file__).parent.glob("[0-9]*.sql")):
             db.execute(script.read_text())
+        restore_bindings(db)
 
 
 if __name__ == "__main__":
