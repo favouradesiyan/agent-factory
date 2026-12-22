@@ -64,7 +64,7 @@ def record(db, pid, action, task=None, **details):
 
 def create(db, plan, key):
     verify(plan)
-    spec = plan.model_dump()
+    spec = plan.model_dump(exclude_none=True)
     pid = uuid4()
     result = db.execute(
         "INSERT INTO plans(id,spec,request_key,policy) VALUES (%s,%s,%s,%s) "
@@ -94,7 +94,28 @@ def inspect(db, pid):
         "SELECT seq,task,action,details,recorded_at FROM history WHERE plan_id=%s ORDER BY seq",
         (pid,),
     ).fetchall()
+    plan["reserved_cost_cents"] = sum(
+        event["details"]["cents"] for event in plan["history"]
+        if event["action"] == "cost_reserved"
+    )
     return plan
+
+
+def reserve_cost(db, pid, wid, agent, client, ceiling):
+    """Called under the plan row lock, in the same transaction as the attempt."""
+    if ceiling is None:
+        return
+    try:
+        cents = client.run_limit_cents(agent)
+    except (httpx.HTTPError, KeyError, TypeError, ValueError, ArithmeticError):
+        raise Blocked("Kora per-run budget unavailable") from None
+    spent = db.execute("""
+        SELECT coalesce(sum((details->>'cents')::bigint),0) AS amount
+        FROM history WHERE plan_id=%s AND action='cost_reserved'
+    """, (pid,)).fetchone()["amount"]
+    if spent + cents > ceiling:
+        raise Blocked("plan cost limit reached")
+    record(db, pid, "cost_reserved", work_id=str(wid), cents=cents)
 
 
 def decide(db, pid, revision, action, actor):

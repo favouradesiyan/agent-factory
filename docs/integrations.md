@@ -74,6 +74,14 @@ Read the returned `status_url`. Review the tasks and role choices before posting
 
 Selecting `kora` permits repository writes after approval. A task creates its own branch. Each dependent receives the reviewed prerequisite branches, commits and draft links. Within one repository it starts from the last prerequisite in dependency order and targets that branch with a stacked draft. For parallel prerequisites, include all their reviewed commits in the new branch. The worker verifies ancestry using GitHub compare or GitLab merge base and blocks a moved or missing prerequisite. Keep prerequisite branches available until review finishes. Across repositories the agent receives the reference data while starting from its own configured base. Coordinate deployment order separately. All merges remain manual. Each recorded review applies only to its observed base and head. Recheck both and CI before merging, including after the factory has finished.
 
+### Optional Kora plan budget
+
+For an approved project, include `"max_cost_cents": 500` in the JSON plan via the API or Slack's `plan` command. This allows up to USD 5.00 in reservations for plan runs. The approval summary includes the cap. Omit it to preserve existing behavior. This setting covers planner, implementer and reviewer runs, including repairs. A simulated plan spends nothing. Standalone chats and planning a brief before approval are outside the project budget.
+
+Grant the worker read access to `GET /api/v1/agent-types/{id}` and set a positive `budget.per_run_limit_usd` in Kora for every participating role. The worker checks that field against the approved agent identity before starting each run. It rounds the entire per-run maximum up to the next cent and records it under a plan lock before dispatch. Missing or zero limits, unreadable grants and insufficient remaining funds block dispatch. A failed or uncertain start keeps its reservation. Use `reserved_cost_cents` and the `cost_reserved` history entries to audit the plan across worker restarts.
+
+This is a conservative admission check. Kora must enforce the underlying limits and actual billing can differ from the reserved amount. Keep provider limits in place and avoid policy changes during execution. Verify the applicable billing mechanism on your installation before authorizing paid runs.
+
 ## Slack
 
 Subscribe the app to `app_mention` and `message.im`. Add `message.channels` or `message.groups` for unmentioned replies in the corresponding channel types. Grant matching history scopes, `app_mentions:read`, `im:history` and `chat:write` as appropriate. Invite the bot only to approved channels. Set the URL to `/hooks/slack/events`. Disable competing Kora Slack triggers for those events.

@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from decimal import Decimal, ROUND_CEILING
 from uuid import uuid4
 
 import httpx
@@ -28,6 +29,18 @@ class Kora:
 
     def get(self, path, **params):
         return self.http.get(path, params=params).raise_for_status().json()
+
+    def run_limit_cents(self, agent):
+        """Reserve the entire policy grant, rounded up to a whole US cent."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", agent):
+            raise ValueError("invalid agent ID")
+        url = self.url.removesuffix("/runs") + "/agent-types/" + agent
+        response = self.http.get(url).raise_for_status()
+        policy = json.loads(response.content, parse_float=Decimal)
+        limit = policy["budget"]["per_run_limit_usd"]
+        if policy["id"] != agent or type(limit) not in (int, Decimal) or not 0 < limit <= 1_000_000:
+            raise ValueError("unverified per-run budget")
+        return int((Decimal(limit) * 100).to_integral_value(rounding=ROUND_CEILING))
 
     def start(self, agent, prompt):
         response = self.http.post(self.url, json={"agent_type_id": agent, "initial_message": prompt})
@@ -127,7 +140,7 @@ def advance(client):
         if job["owner_plan"]:
             # A different worker may have scheduled this turn before a grant changed.
             # Serialize the dispatch reservation with owner decisions on the same plan.
-            from .flow import Blocked, check_policy
+            from .flow import Blocked, check_policy, reserve_cost
             from .plan import Plan
 
             owner = db.execute("""
@@ -137,9 +150,15 @@ def advance(client):
             if not owner:
                 return False
             try:
-                check_policy(owner, Plan.model_validate(owner["spec"]))
+                plan = Plan.model_validate(owner["spec"])
+                check_policy(owner, plan)
             except (Blocked, KeyError, ValueError, TypeError):
                 db.execute("UPDATE work SET hold='plan authorization changed' WHERE id=%s", (wid,))
+                return True
+            try:
+                reserve_cost(db, job["owner_plan"], wid, agent, client, plan.max_cost_cents)
+            except Blocked as exc:
+                db.execute("UPDATE work SET hold=%s WHERE id=%s", (str(exc), wid))
                 return True
         prompt = job["content"]
         if run:

@@ -51,6 +51,7 @@ class Plan(Strict):
     parallelism: int = Field(default=2, ge=1, le=4)
     timeout_minutes: int = Field(default=60, ge=1, le=1440)
     max_runs: int = Field(default=20, ge=1, le=100)
+    max_cost_cents: int | None = Field(default=None, ge=1, le=100_000_000)
     runtime: Literal["simulated", "kora"] = "simulated"
 
     @model_validator(mode="after")
