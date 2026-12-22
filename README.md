@@ -2,7 +2,7 @@
 
 A conversation can outlive the worker that started it. Submit a request, pause the worker, send a follow-up and watch it finish on the same run when the worker returns.
 
-**Local developer preview** · The API, queue and PostgreSQL storage are real. The agent echoes input deterministically. It cannot read a repository, call a model or publish code. Kora, Slack and repository integrations are on the [roadmap](https://github.com/favouradesiyan/agent-factory/milestones).
+**Developer preview** · Run the local demo in Docker with a deterministic simulated agent. You can also configure Kora, Slack and draft delivery on GitHub.com or GitLab.com. Their contracts are tested with isolated fixtures. Live access, publication and provider billing remain unverified.
 
 ## Run the demo
 
@@ -11,9 +11,28 @@ Install Docker with the Compose v2 plugin and Make. From the repository root, ru
 ```sh
 make dev
 make smoke
+make project
 ```
 
 Open [the interactive API](http://127.0.0.1:8000/docs). The smoke test stops and restarts the demo worker, so run it when no one else is using the demo. It checks that retries create a single conversation and a single follow-up, then verifies both replies and the run ID after restart.
+
+### Run a project
+
+`make project` submits a simulated two-task plan, approves that exact revision and waits for an API change to pass independent review before a dependent chart task starts. The test checks six role runs and reports simulated draft links. It calls no external service. For a custom plan, use the [project API example](docs/integrations.md#project-configuration).
+
+```mermaid
+flowchart TD
+    A[Approve tasks] --> B[Plan one task]
+    B --> C[Implement]
+    C --> D[Verify branch and checks]
+    D -->|Pass| E[Independent review]
+    D -->|Fail| F{Repairs left?}
+    E -->|Changes requested| F
+    F -->|Yes| C
+    F -->|No| G[Blocked]
+    E -->|Approve| H[Draft ready for maintainer]
+    H -->|Release dependent task| B
+```
 
 ### Try a conversation
 
@@ -46,9 +65,14 @@ The API is for one trusted local user. It has **no authentication**. Keep the lo
 
 ## Where it fits
 
-Agent Factory will coordinate tasks and preserve conversations. [Kora](https://github.com/runkora/kora) will run coding agents on Kubernetes and manage model providers. Operators choose the allowed agents and their grants. Maintainers control merges.
+Agent Factory coordinates tasks and preserves conversations. Configure [Kora](https://github.com/runkora/kora) to run coding agents on Kubernetes and manage model providers. Operators choose the allowed agents and their grants. Maintainers control merges.
 
 - [Architecture](docs/architecture.md)
+- [Kora, project API, Slack and Git host configuration](docs/integrations.md)
+- [Kubernetes installation and recovery](docs/operations.md)
+- [Release checklist](docs/release.md)
+- [Optional account-backed execution assessment](docs/account-access.md)
+- [Project milestones](https://github.com/favouradesiyan/agent-factory/milestones)
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md)
 

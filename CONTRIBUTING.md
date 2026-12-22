@@ -4,7 +4,7 @@ Start with the [open issues](https://github.com/favouradesiyan/agent-factory/iss
 
 ## Development checks
 
-Run `make test` for the isolated integration suite. Run `make dev` followed by `make smoke` for the process restart test. Stop the demo with `make down`. Use a Docker Compose v2 installation with support for `up --wait`. All four commands work without installing Python on the host.
+Run `make test` for the isolated integration suite. Run `make dev` followed by `make smoke` for the process restart test and `make project` for an approved two-task handoff. Stop the demo with `make down`. Use a Docker Compose v2 installation with support for `up --wait`. These commands work without installing Python on the host.
 
 ## Review
 

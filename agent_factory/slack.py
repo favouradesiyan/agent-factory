@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from . import flow
 from .db import connect
 from .plan import Plan
+from .kora import agents
 
 
 def decode(raw, headers):
@@ -110,8 +111,10 @@ def ingest(data):
                     return
             else:
                 wid = uuid4()
-                db.execute("INSERT INTO work(id,create_key,run_id,agent) VALUES (%s,%s,%s,%s)",
-                           (wid, f"slack:{tid}", uuid4(), os.getenv("KORA_READER") or None))
+                reader = os.getenv("KORA_READER") or None
+                db.execute("INSERT INTO work(id,create_key,run_id,agent,agent_type) "
+                           "VALUES (%s,%s,%s,%s,%s)",
+                           (wid, f"slack:{tid}", uuid4(), reader, agents().get(reader)))
             db.execute("INSERT INTO slack_threads(id,team,channel,root,owner_id,work_id,plan_id) "
                        "VALUES (%s,%s,%s,%s,%s,%s,%s)", (tid, *key, user, wid, pid))
             if pid:

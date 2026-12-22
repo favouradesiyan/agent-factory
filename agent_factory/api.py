@@ -7,13 +7,13 @@ from uuid import UUID, uuid4
 
 import psycopg
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StringConstraints
 
 from .db import connect
 from .kora import agents
 from .plan import Name, Plan
 from . import flow, slack
-from fastapi.responses import JSONResponse
 
 app = FastAPI(title="Agent Factory local demo")
 Key = Annotated[str, Header(alias="Idempotency-Key", pattern=r"^[!-~]{1,128}$")]
@@ -81,9 +81,9 @@ def submit(body: Request, key: Key):
     with connect() as db:
         work_id = uuid4()
         created = db.execute(
-            "INSERT INTO work (id, create_key, run_id, agent) VALUES (%s, %s, %s, %s) "
+            "INSERT INTO work (id, create_key, run_id, agent, agent_type) VALUES (%s, %s, %s, %s, %s) "
             "ON CONFLICT (create_key) DO NOTHING RETURNING id",
-            (work_id, key, uuid4(), body.agent),
+            (work_id, key, uuid4(), body.agent, agents().get(body.agent)),
         ).fetchone()
         if not created:
             # A new statement sees the winner of a concurrent insert at READ COMMITTED.
