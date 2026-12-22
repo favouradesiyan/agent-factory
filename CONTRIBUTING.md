@@ -1,0 +1,12 @@
+# Contributing
+
+Start with the [open issues](https://github.com/favouradesiyan/agent-factory/issues). Describe the behavior you want, add a failing example and keep the PR focused on one change. Include the steps you ran and their results. Use synthetic fixtures. Leave real hosts, credentials and private run logs out of code and discussions.
+
+## Review
+
+- Explain any change to persistence, replay, permissions or external side effects. Include an upgrade and recovery plan for schema changes.
+- Keep pull request checks free of secrets. Pin external actions to reviewed commits and avoid granting write access to jobs running contributor code.
+- Have a maintainer review changes to workflows, dependencies and authorization before merging. Review the exact revision that passed checks.
+- A public issue or label never authorizes an agent to use credentials. A supervised trial uses a fixed, reviewed task on an isolated checkout. Do not point a privileged runner at an untrusted fork.
+
+Report sensitive problems using [the security policy](SECURITY.md).
