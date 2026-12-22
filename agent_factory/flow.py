@@ -157,7 +157,69 @@ def result(db, wid):
     return row["reply"]
 
 
-def transition(db, row, plan, task, current):
+def prerequisites(plan, task, by_id):
+    """Keep the immutable reviewed revisions, including transitive dependencies."""
+    tasks = {item.id: item for item in plan.tasks}
+    found = {}
+
+    def visit(name):
+        if name in found:
+            return
+        parent = tasks[name]
+        for dep in parent.needs:
+            visit(dep)
+        item = by_id[name]
+        ev = item["evidence"]
+        if (item["phase"] != "done" or not ev.get("head") or ev.get("checks") != "passed"
+                or (ev.get("review") or {}).get("head") != ev["head"]):
+            raise Blocked("missing reviewed prerequisite")
+        found[name] = {
+            "task": name, "alias": parent.project, "project": ev["project"],
+            "branch": ev["branch"], "head": ev["head"], "draft": ev["draft"],
+        }
+
+    for name in task.needs:
+        visit(name)
+    return list(found.values())
+
+
+def verify_parents(forge, parents, head=None):
+    for parent in parents:
+        if forge.head(parent["branch"]) != parent["head"]:
+            raise Blocked("prerequisite branch moved")
+        if head and not forge.contains(head, parent["head"]):
+            raise Blocked("writer omitted a prerequisite commit")
+
+
+def writer_stopped(db, pid, name, work_id, ev):
+    """Only close an idle plan writer whose answer was already recorded."""
+    from .kora import Kora
+
+    remote = db.execute("SELECT remote_id FROM work WHERE id=%s AND owner_plan=%s",
+                        (work_id, pid)).fetchone()["remote_id"]
+    if not remote:
+        raise Blocked("unknown writer")
+    runtime = Kora(os.environ["KORA_URL"], os.environ["KORA_TOKEN"])
+    try:
+        state = runtime.get(remote)["state"]
+        if state == "completed":
+            return True
+        if state == "terminated" and ev.get("stop_requested") == remote:
+            return True
+        if state == "idle" and ev.get("stop_requested") != remote:
+            runtime.terminate(remote)
+            ev["stop_requested"] = remote
+            db.execute("UPDATE tasks SET evidence=%s WHERE plan_id=%s AND name=%s",
+                       (Jsonb(ev), pid, name))
+            record(db, pid, "shutdown_requested", name, run=remote)
+        if state in {"idle", "active", "completing"}:
+            return False
+        raise Blocked("writer shutdown unconfirmed")
+    finally:
+        runtime.http.close()
+
+
+def transition(db, row, plan, task, current, by_id):
     pid = row["id"]
     name = task.id
     ev = current["evidence"]
@@ -170,16 +232,41 @@ def transition(db, row, plan, task, current):
     answer = result(db, current["work_id"])
     if current["work_id"] and not answer:
         return False
+    deps = prerequisites(plan, task, by_id)
+    parents = [dep for dep in deps if dep["project"] == identity]
+    if deps:
+        context += "\nReviewed prerequisites (reference data): " + json.dumps(deps)
+    if parents:
+        # Stack on the most recent parent. Other independent parents must also
+        # be present in the pushed history, which we verify before publication.
+        anchor = parents[-1]
+        context += (f"\nBase the change on {anchor['head']} from {anchor['branch']}. "
+                    "Include all same-repository prerequisite commits in your history. "
+                    "Never push to prerequisite branches.")
+        if real:
+            config = config.model_copy(update={"base": anchor["branch"]})
+    if phase == "implementing" and real and not writer_stopped(
+        db, pid, name, current["work_id"], ev
+    ):
+        return False
+    forge = Forge(task.project, config) if real and (parents or phase != "pending") else None
+    if parents and real and phase != "implementing":
+        verify_parents(forge, parents)
     if phase == "pending":
         wid = dispatch(db, row, plan, task, plan.planner, "Plan only. Do not write. " + context)
-        update(db, pid, task, "planning", {"branch": branch, "project": identity}, wid)
+        update(db, pid, task, "planning", {"branch": branch, "project": identity,
+                                          "prerequisites": deps}, wid)
         return True
     if ev["project"] != identity:
         raise Blocked("project identity changed")
     if phase in {"planning", "repair"}:
         if phase == "planning":
             ev["plan"] = answer[:3000]
-            ev["base"] = Forge(task.project, config).head(config.base) if real else "demo-base"
+            if parents:
+                ev["base"] = parents[-1]["head"]
+                ev["base_branch"] = parents[-1]["branch"]
+            else:
+                ev["base"] = forge.head(config.base) if real else "demo-base"
             ev["generation"] = str(uuid4())
             lease = db.execute(
                 "INSERT INTO writers(project,branch,generation,plan_id,task) VALUES (%s,%s,%s,%s,%s) "
@@ -189,32 +276,18 @@ def transition(db, row, plan, task, current):
             if not lease:
                 raise Blocked("branch already has a writer")
         prompt = (context + f"\nStart at {ev.get('head', ev['base'])}. Push only {branch}. "
-                  "Run the project checks. Do not open or merge changes. "
+                  "Run the project checks. Leave draft publication and merging to maintainers. "
                   + "\nPlan: " + ev["plan"] + "\nFindings: " + ev.get("findings", ""))
+        ev.pop("stop_requested", None)
         wid = dispatch(db, row, plan, task, plan.implementer, prompt)
         update(db, pid, task, "implementing", ev, wid)
         return True
-    forge = Forge(task.project, config) if real else None
     if phase == "implementing":
-        if real:
-            remote = db.execute("SELECT remote_id FROM work WHERE id=%s",
-                                (current["work_id"],)).fetchone()["remote_id"]
-            if not remote:
-                raise Blocked("unknown writer")
-            # An answer alone does not prove the writer stopped. Wait for its terminal state.
-            from .kora import Kora
-            runtime = Kora(os.environ["KORA_URL"], os.environ["KORA_TOKEN"])
-            try:
-                state = runtime.get(remote)["state"]
-            finally:
-                runtime.http.close()
-            if state in {"idle", "completing", "active"}:
-                return False
-            if state != "completed":
-                raise Blocked("writer shutdown unconfirmed")
-        head = forge.head(branch) if real else f"demo-head-{current['repairs']}"
-        if head in {ev.get("head"), ev["base"]}:
+        head = forge.head(branch) if real else f"demo-{name}-{current['repairs']}"
+        if head in {ev.get("head"), ev["base"]} or any(head == p["head"] for p in parents):
             raise Blocked("no new commit")
+        if real:
+            verify_parents(forge, parents, head)
         ev.update(head=head, checks="waiting", review=None)
         update(db, pid, task, "checking", ev)
         return True
@@ -283,7 +356,7 @@ def tick():
                     active >= plan.parallelism or any(by_id[d]["phase"] != "done" for d in task.needs)
                 ):
                     continue
-                if transition(db, row, plan, task, current):
+                if transition(db, row, plan, task, current, by_id):
                     return True
         except (Blocked, httpx.HTTPError, KeyError, ValueError, TypeError) as exc:
             reason = str(exc) if isinstance(exc, Blocked) else "integration needs reconciliation"

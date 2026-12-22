@@ -63,6 +63,14 @@ class Forge:
             raise Blocked("invalid branch head")
         return sha
 
+    def contains(self, head, ancestor):
+        """Verify the writer included a prerequisite, independent of its prompt."""
+        if self.github:
+            comparison = self.get(f"/compare/{ancestor}...{head}", per_page=1)
+            return comparison["status"] in {"ahead", "identical"}
+        base = self.get("/repository/merge_base", **{"refs[]": [ancestor, head]})
+        return base["id"] == ancestor
+
     def draft(self, branch, title, expected):
         if not branch.startswith("factory/") or self.head(branch) != expected:
             raise Blocked("unexpected source branch or head")
