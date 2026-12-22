@@ -115,13 +115,29 @@ class Forge:
             raise Blocked("draft identity or revision mismatch")
         return url
 
+    def github_checks(self, sha):
+        """Read a complete check set before deciding whether a name is unique."""
+        runs = []
+        total = None
+        for page in range(1, 11):
+            data = self.get(f"/commits/{sha}/check-runs", per_page=100, page=page, filter="latest")
+            if total is None:
+                total = data["total_count"]
+            if total != data["total_count"] or not data["check_runs"]:
+                return []
+            runs.extend(data["check_runs"])
+            if len(runs) == total:
+                if len({r["id"] for r in runs}) != total:
+                    return []
+                return [(r["name"], r["conclusion"] if r["status"] == "completed" else None)
+                        for r in runs if r["head_sha"] == sha]
+        raise Blocked("too many GitHub checks to verify")
+
     def checks(self, branch, sha):
         if self.head(branch) != sha:
             raise Blocked("head moved during checks")
         if self.github:
-            page = self.get(f"/commits/{sha}/check-runs", per_page=100, filter="latest")
-            rows = [(r["name"], r["conclusion"]) for r in page["check_runs"]
-                    if r["head_sha"] == sha]
+            rows = self.github_checks(sha)
         else:
             pipelines = self.get("/pipelines", sha=sha, ref=branch, order_by="id", sort="desc")
             if not pipelines:
@@ -140,4 +156,8 @@ class Forge:
             return "failed"
         if any(sum(n == check for n, _ in rows) != 1 for check in required):
             return "waiting"
-        return "passed" if all(s == "success" for s in results) else "waiting"
+        if not all(s == "success" for s in results):
+            return "waiting"
+        if self.head(branch) != sha:
+            raise Blocked("head moved during checks")
+        return "passed"
