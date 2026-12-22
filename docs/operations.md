@@ -36,6 +36,10 @@ The migration preserves run IDs, event cursors and uncertain-dispatch holds. It 
 
 Migration 007 adds a sequence to the notification outbox. Drain pending Slack messages before upgrading if their original order matters. Historical retry timestamps cannot reconstruct that order. The migration takes a table lock, so schedule it outside peak delivery. New messages wait behind earlier retries in the same thread. After six failed attempts the failed notification remains available for investigation and subsequent messages can proceed. Other threads progress independently.
 
+## Conversation evidence on upgrade
+
+Migration 008 adds nullable source run and sequence fields to each turn. It can attribute only the most recent dispatched answer from a legacy conversation's saved cursor. Earlier turns remain readable and their origin stays unknown. A worker must never guess an earlier run ID. A completed session with missing evidence requires operator investigation. The older API ignores the new columns on rollback.
+
 ## Diagnose a stalled project
 
 Read the plan status, revision, history, work ID, outstanding writer generation and evidence. Investigate using protected database access. These example queries omit user text and tokens.

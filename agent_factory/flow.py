@@ -64,7 +64,7 @@ def record(db, pid, action, task=None, **details):
 
 def create(db, plan, key):
     verify(plan)
-    spec = plan.model_dump()
+    spec = plan.model_dump(exclude_none=True)
     pid = uuid4()
     result = db.execute(
         "INSERT INTO plans(id,spec,request_key,policy) VALUES (%s,%s,%s,%s) "
@@ -94,7 +94,28 @@ def inspect(db, pid):
         "SELECT seq,task,action,details,recorded_at FROM history WHERE plan_id=%s ORDER BY seq",
         (pid,),
     ).fetchall()
+    plan["reserved_cost_cents"] = sum(
+        event["details"]["cents"] for event in plan["history"]
+        if event["action"] == "cost_reserved"
+    )
     return plan
+
+
+def reserve_cost(db, pid, wid, agent, client, ceiling):
+    """Called under the plan row lock, in the same transaction as the attempt."""
+    if ceiling is None:
+        return
+    try:
+        cents = client.run_limit_cents(agent)
+    except (httpx.HTTPError, KeyError, TypeError, ValueError, ArithmeticError):
+        raise Blocked("Kora per-run budget unavailable") from None
+    spent = db.execute("""
+        SELECT coalesce(sum((details->>'cents')::bigint),0) AS amount
+        FROM history WHERE plan_id=%s AND action='cost_reserved'
+    """, (pid,)).fetchone()["amount"]
+    if spent + cents > ceiling:
+        raise Blocked("plan cost limit reached")
+    record(db, pid, "cost_reserved", work_id=str(wid), cents=cents)
 
 
 def decide(db, pid, revision, action, actor):
@@ -193,15 +214,19 @@ def verify_parents(forge, parents, head=None):
 
 def writer_stopped(db, pid, name, work_id, ev):
     """Only close an idle plan writer whose answer was already recorded."""
-    from .kora import Kora
+    from .kora import Kora, matches_run
 
-    remote = db.execute("SELECT remote_id FROM work WHERE id=%s AND owner_plan=%s",
-                        (work_id, pid)).fetchone()["remote_id"]
-    if not remote:
+    writer = db.execute("SELECT remote_id,agent_type FROM work WHERE id=%s AND owner_plan=%s",
+                        (work_id, pid)).fetchone()
+    if not writer or not writer["remote_id"]:
         raise Blocked("unknown writer")
+    remote = writer["remote_id"]
     runtime = Kora(os.environ["KORA_URL"], os.environ["KORA_TOKEN"])
     try:
-        state = runtime.get(remote)["state"]
+        observed = runtime.get(remote)
+        if not matches_run(observed, remote, writer["agent_type"]):
+            raise Blocked("writer identity changed")
+        state = observed["state"]
         if state == "completed":
             return True
         if state == "terminated" and ev.get("stop_requested") == remote:

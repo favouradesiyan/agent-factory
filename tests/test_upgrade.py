@@ -63,13 +63,13 @@ def test_upgrade_poll_and_continue(database, monkeypatch):
         }
 
     class Runtime:
-        def read(self, run, cursor):
+        def read(self, run, cursor, agent):
             assert (run, cursor) == ("pending", 7)
             return 8, "recovered", None
 
         def get(self, run):
             assert run == "done"
-            return {"state": "idle"}
+            return {"state": "idle", "id": run, "agent_type_id": "original"}
 
         def send(self, run, prompt):
             assert run == "done" and prompt.endswith("continue")
@@ -83,6 +83,8 @@ def test_upgrade_poll_and_continue(database, monkeypatch):
         assert kora.advance(runtime)
         status = client.get(f"{ROOT}/{done}").json()
         assert status["remote_id"] == "done" and not status["hold"]
+        assert status["turns"][0]["remote_run_id"] == "done"
+        assert status["turns"][0]["reply_seq"] == 7
     with connect() as db:
         assert db.execute("SELECT sent_at FROM turns WHERE work_id=%s AND position=2",
                           (done,)).fetchone()["sent_at"]

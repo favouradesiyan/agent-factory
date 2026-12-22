@@ -69,6 +69,8 @@ def summary(pid, spec):
     roles = (f"\nAgents: {spec.planner}, {spec.implementer}, {spec.reviewer}. "
              f"Limits: {spec.max_runs} runs, {spec.max_repairs} repairs per task, "
              f"{spec.timeout_minutes} minutes, {spec.parallelism} parallel tasks.")
+    if spec.max_cost_cents is not None:
+        roles += f" Plan budget USD {spec.max_cost_cents / 100:.2f}."
     if len(head + detail + roles) > 3300:
         return head + "Plan too long for Slack. Review and approve through the private API."
     return head + detail + roles + "\nReview all tasks before replying approve 1 or cancel 1."

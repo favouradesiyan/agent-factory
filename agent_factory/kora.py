@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from decimal import Decimal, ROUND_CEILING
 from uuid import uuid4
 
 import httpx
@@ -12,6 +13,11 @@ from .db import connect
 
 def agents():
     return json.loads(os.getenv("KORA_AGENTS", "{}"))
+
+
+def matches_run(remote, run, agent):
+    return (isinstance(remote, dict) and remote.get("id") == run
+            and bool(agent) and remote.get("agent_type_id") == agent)
 
 
 class Kora:
@@ -29,6 +35,18 @@ class Kora:
     def get(self, path, **params):
         return self.http.get(path, params=params).raise_for_status().json()
 
+    def run_limit_cents(self, agent):
+        """Reserve the entire policy grant, rounded up to a whole US cent."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", agent):
+            raise ValueError("invalid agent ID")
+        url = self.url.removesuffix("/runs") + "/agent-types/" + agent
+        response = self.http.get(url).raise_for_status()
+        policy = json.loads(response.content, parse_float=Decimal)
+        limit = policy["budget"]["per_run_limit_usd"]
+        if policy["id"] != agent or type(limit) not in (int, Decimal) or not 0 < limit <= 1_000_000:
+            raise ValueError("unverified per-run budget")
+        return int((Decimal(limit) * 100).to_integral_value(rounding=ROUND_CEILING))
+
     def start(self, agent, prompt):
         response = self.http.post(self.url, json={"agent_type_id": agent, "initial_message": prompt})
         run_id = response.raise_for_status().json()["id"]
@@ -43,9 +61,12 @@ class Kora:
         """Request closure. The coordinator still has to confirm the terminal state."""
         self.http.delete(run).raise_for_status()
 
-    def read(self, run, cursor):
+    def read(self, run, cursor, agent):
         """Return the next completed assistant turn. Never expose reasoning or tool logs."""
-        state = self.get(run)["state"]
+        remote = self.get(run)
+        if not matches_run(remote, run, agent):
+            return cursor, None, "run identity mismatch"
+        state = remote["state"]
         if state in {"failed", "terminated", "budget_exhausted"}:
             return cursor, None, state
         page = self.get(f"{run}/events", after_seq=cursor, limit=100)
@@ -65,6 +86,17 @@ class Kora:
         if state == "completed" and not page["has_more"]:
             return cursor, None, "ended without an answer"
         return cursor, None, None
+
+
+def continuation(prior, prompt):
+    """Keep both sides of the last exchange and its origin within a fixed limit."""
+    context = {"run": prior["remote_run_id"][:128], "sequence": prior["reply_seq"]}
+    for field in ("content", "reply"):
+        context[field] = prior[field][:1800]
+    while len(encoded := json.dumps(context, ensure_ascii=False)) > 4000:
+        field = max(("content", "reply"), key=lambda name: len(context[name]))
+        context[field] = context[field][:len(context[field]) // 2]
+    return "Previous exchange (context only): " + encoded + "\nNew request: " + prompt
 
 
 def advance(client):
@@ -103,20 +135,20 @@ def advance(client):
             return True
         if job["sent_at"]:
             try:
-                seq, answer, hold = client.read(run, job["cursor_seq"])
+                seq, answer, hold = client.read(run, job["cursor_seq"], agent)
             except (httpx.TimeoutException, httpx.NetworkError):
                 return True
             except (httpx.HTTPError, KeyError, ValueError, TypeError):
                 seq, answer, hold = job["cursor_seq"], None, "Kora read failed"
             db.execute("UPDATE work SET cursor_seq=%s, hold=%s WHERE id=%s", (seq, hold, wid))
             if answer:
-                db.execute("UPDATE turns SET reply=%s WHERE work_id=%s AND position=%s",
-                           (answer, wid, pos))
+                db.execute("UPDATE turns SET reply=%s, remote_run_id=%s, reply_seq=%s "
+                           "WHERE work_id=%s AND position=%s", (answer, run, seq, wid, pos))
             return True
         if job["owner_plan"]:
             # A different worker may have scheduled this turn before a grant changed.
             # Serialize the dispatch reservation with owner decisions on the same plan.
-            from .flow import Blocked, check_policy
+            from .flow import Blocked, check_policy, reserve_cost
             from .plan import Plan
 
             owner = db.execute("""
@@ -126,26 +158,40 @@ def advance(client):
             if not owner:
                 return False
             try:
-                check_policy(owner, Plan.model_validate(owner["spec"]))
+                plan = Plan.model_validate(owner["spec"])
+                check_policy(owner, plan)
             except (Blocked, KeyError, ValueError, TypeError):
                 db.execute("UPDATE work SET hold='plan authorization changed' WHERE id=%s", (wid,))
+                return True
+            try:
+                reserve_cost(db, job["owner_plan"], wid, agent, client, plan.max_cost_cents)
+            except Blocked as exc:
+                db.execute("UPDATE work SET hold=%s WHERE id=%s", (str(exc), wid))
                 return True
         prompt = job["content"]
         if run:
             try:
-                state = client.get(run)["state"]
-            except (httpx.HTTPError, KeyError, ValueError):
+                remote = client.get(run)
+                state = remote["state"]
+            except (httpx.HTTPError, KeyError, ValueError, TypeError):
                 db.execute("UPDATE work SET hold='state check failed' WHERE id=%s", (wid,))
+                return True
+            if not matches_run(remote, run, agent):
+                db.execute("UPDATE work SET hold='run identity mismatch' WHERE id=%s", (wid,))
                 return True
             if state in {"starting", "pending", "active", "completing"}:
                 return True
             if state == "completed":
                 prior = db.execute(
-                    "SELECT content, reply FROM turns WHERE work_id=%s AND position=%s",
+                    "SELECT content, reply, remote_run_id, reply_seq FROM turns "
+                    "WHERE work_id=%s AND position=%s",
                     (wid, pos - 1),
                 ).fetchone()
-                prompt = ("Previous exchange (context only): " + json.dumps(prior)[:4000]
-                          + "\nNew request: " + prompt)
+                if (not prior or not prior["reply"] or prior["remote_run_id"] != run
+                        or not prior["reply_seq"] or prior["reply_seq"] != job["cursor_seq"]):
+                    db.execute("UPDATE work SET hold='missing reply evidence' WHERE id=%s", (wid,))
+                    return True
+                prompt = continuation(prior, prompt)
                 run = None
             elif state != "idle":
                 db.execute("UPDATE work SET hold='previous run unavailable' WHERE id=%s", (wid,))
@@ -162,6 +208,15 @@ def advance(client):
             client.send(run, prompt)
         else:
             run = client.start(agent, prompt)
+    except httpx.HTTPStatusError as exc:
+        # Leave timeouts and uncertain server responses on the existing dispatch hold.
+        if exc.response.status_code in {401, 403}:
+            with connect() as db:
+                db.execute("UPDATE work SET hold='Kora access denied' WHERE id=%s "
+                           "AND hold='reconcile dispatch' AND EXISTS "
+                           "(SELECT 1 FROM turns WHERE work_id=%s AND attempt=%s)",
+                           (wid, wid, attempt))
+        return True
     except (httpx.HTTPError, KeyError, TypeError, ValueError):
         return True
     with connect() as db:

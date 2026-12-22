@@ -49,9 +49,9 @@ def test_delivery_contract(client, monkeypatch, scenario):
             return str(len(roles))
 
         def get(self, run_id):
-            return {"state": "completed"}
+            return {"state": "completed", "id": run_id, "agent_type_id": "write"}
 
-        def read(self, run_id, cursor):
+        def read(self, run_id, cursor, agent):
             return 1, responses[run_id], None
 
     class Repository:
