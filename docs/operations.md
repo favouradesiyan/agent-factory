@@ -1,0 +1,63 @@
+# Deployment and recovery
+
+## Install in an isolated namespace
+
+The chart needs an existing PostgreSQL database, three existing Secrets and a reviewed image. It does not install a database, a gateway, Kora or Slack. Use DNS and database TLS appropriate for your environment. Keep the service private.
+
+1. Set up PostgreSQL and back up the database. Provision a migration user with schema ownership and grant the API and worker access to the tables and sequences it creates. In an empty database, configure default privileges first. Apply the same grants on upgrades.
+2. Create three separate Secrets. Each must have `DATABASE_URL`. Set a strong random `FACTORY_TOKEN` in the API Secret. Add optional integration credentials according to [the access table](integrations.md). Never store these values in Helm values. Restart deployments after rotating environment-based credentials.
+3. Set `image.repository`, `image.digest`, `secrets.apiExistingSecret`, `secrets.workerExistingSecret` and `secrets.migrationExistingSecret`. Optionally supply `config.existingConfigMap` for non-secret settings. The fixture switch is strictly for disposable CI. Validate with the actual release digest and configuration.
+4. Run the following from the repository root, substituting the approved namespace and values file.
+
+```sh
+helm lint charts/agent-factory -f operator-values.yaml
+helm upgrade --install factory charts/agent-factory \
+  --namespace agents -f operator-values.yaml --wait --timeout 5m
+kubectl -n agents get deployments,jobs,services
+kubectl -n agents port-forward service/factory-agent-factory 8000:8000
+```
+
+The migration Job is a pre-install and pre-upgrade hook. It takes a PostgreSQL advisory lock and applies additive, idempotent scripts in order. It needs access to the database before the Deployments start. The chart uses non-root containers, a read-only root filesystem and no mounted Kubernetes token. Its NetworkPolicy restricts ingress to the namespace on the API port. Configure separate egress controls. Add explicit ingress rules for a gateway in another namespace. The chart creates no public route.
+
+Check `/livez` and `/readyz`, then make a request with the operator bearer token. The worker writes its heartbeat in `/tmp`. Inspect job and pod events, restarts and database availability if progress stops. Never post raw environments or conversation contents in a public issue.
+
+## Upgrade from a database without frozen bindings
+
+Pause intake and stop old API and worker replicas before migrating. Back up PostgreSQL and retain the **old** deployment configuration. A fresh install or an already bound database needs no additional settings.
+
+1. For legacy conversations, set `LEGACY_KORA_AGENTS` in the migration Job Secret to the previous deployment's JSON map of agent aliases to type IDs. Verify these IDs against historical runs. Never substitute a new mapping for an unverified old one.
+2. For running, paused or unapproved Kora plans, also set `LEGACY_FACTORY_PROJECTS` to the previous deployment's JSON project configuration. Use the same structure as `FACTORY_PROJECTS`. No Kora or repository API tokens are needed.
+3. Run the normal migration Job or `python -m agent_factory.db` against the backed-up deployment database. Missing historical entries abort the transaction. Correct the snapshot and rerun. If an alias was reused for multiple historical IDs, keep the affected deployment paused until the per-run identities have been reconciled. A single alias map cannot disambiguate them.
+4. Verify that `SELECT count(*) FROM work WHERE agent IS NOT NULL AND agent_type IS NULL` returns zero. Remove the temporary migration settings and start the new processes. Rerunning the migration does not replace recorded bindings. A runtime mapping change blocks work pending review.
+
+The migration preserves run IDs, event cursors and uncertain-dispatch holds. It clears the old deadline message only on unbound work without an overdue pending turn. Leave genuine timeouts and other holds for operator investigation.
+
+## Diagnose a stalled project
+
+Read the plan status, revision, history, work ID, outstanding writer generation and evidence. Investigate using protected database access. These example queries omit user text and tokens.
+
+```sql
+SELECT phase, count(*) FROM plans GROUP BY phase;
+SELECT w.id, w.remote_id, w.hold, t.position, t.attempt, t.sent_at
+FROM work w JOIN turns t ON t.work_id = w.id
+WHERE w.hold IS NOT NULL AND t.reply IS NULL;
+SELECT project, branch, generation, plan_id, task FROM writers;
+SELECT count(*) FROM outbox WHERE NOT sent AND attempts >= 6;
+```
+
+| Condition | Action |
+| --- | --- |
+| Pending approval | Confirm the submitted tasks, targets and agents. Act against the current revision. |
+| Pause or cancel | New scheduling stops. A dispatched remote run can still be active. Stop it in Kora, confirm its terminal state, then check the remote head. |
+| Dispatch hold | A short hold during a request is normal. For a persistent hold, match the attempt ID to Kora run history. A missing HTTP response is not proof of absence. Do not start a replacement while execution is uncertain. |
+| Failed provider or checks | Investigate the token, grants, agent availability and exact pipeline head. Preserve the original attempts and costs. A blocked plan requires operator intervention. |
+| Uncertain draft publication | Search the project for the existing draft by source and target. Verify project ID, source head and base before deciding whether to reuse it. Never open a second draft speculatively. |
+| Notification retries exhausted | Check Slack membership, scope, rate limits and token expiry. Compare the logical notification with the thread before manually requeuing it. |
+
+For an abandoned plan, cancel dispatch and keep its history. Resolve active runs, check for unpushed changes and verify the branch before submitting replacement work. This version does not automatically clear an ambiguous writer or transfer a failed plan to another model. Never delete a lease simply because a timeout elapsed.
+
+## Upgrade and rollback
+
+Save the exact chart archive, image digest and configuration. Drain ongoing writes and take a tested database backup. Inspect migrations for compatibility before upgrading. Use `helm history factory -n agents` to find the previous revision and `helm rollback factory REVISION -n agents --wait` for a compatible downgrade. Helm cannot undo database changes. Restore to an isolated database and reconcile external changes before reconnecting if the schema cannot be downgraded.
+
+The Kind CI job exercises a local fixture image, temporary PostgreSQL, one authenticated request, a scale change and rollback. Hosted charts, identity integration, live provider billing, database recovery from backup and real repository permissions require environment-specific acceptance.

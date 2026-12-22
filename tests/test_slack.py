@@ -62,3 +62,41 @@ def test_slack_approval(client, monkeypatch):
     post(client, "3", dict(event, text="cancel 1", ts="2.03", thread_ts="2.01"))
     with connect() as db:
         assert db.execute("SELECT phase FROM plans").fetchone()["phase"] == "running"
+
+
+def test_single_edit_is_gated(client, monkeypatch):
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", "fixture")
+    monkeypatch.setenv("SLACK_ALLOW", "T/C/U")
+    post(client, "edit", dict(channel="C", user="U", type="app_mention",
+                              text="<@bot> edit api Update the timeout", ts="1.1"))
+    with connect() as db:
+        row = db.execute("SELECT phase,spec FROM plans").fetchone()
+        assert row["phase"] == "awaiting_approval"
+        assert row["spec"]["tasks"][0]["request"] == "Update the timeout"
+        assert row["spec"]["runtime"] == "simulated"
+
+
+def test_planner_proposal_cannot_expand_scope(client, monkeypatch):
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", "fixture")
+    monkeypatch.setenv("SLACK_ALLOW", "T/C/U")
+    monkeypatch.setenv("KORA_AGENTS", '{"planner":"p","builder":"w","reviewer":"r"}')
+    monkeypatch.setenv("FACTORY_ROLES", json.dumps({
+        "planner": ["planner"], "implementer": ["builder"], "reviewer": ["reviewer"]
+    }))
+    monkeypatch.setenv("FACTORY_PROJECTS", json.dumps({
+        key: {"provider": "github", "id": idx, "path": "demo/" + key, "checks": ["unit"]}
+        for idx, key in enumerate(["api", "admin"], 1)
+    }))
+    for idx, target in enumerate(["api", "admin"], 1):
+        post(client, f"event-{idx}", dict(channel="C", user="U", type="app_mention",
+                                         text="brief api Improve readiness", ts=f"{idx}.1"))
+        with connect() as db:
+            payload = {"tasks": [{"id": "one", "project": target, "request": "Add tests"}]}
+            db.execute("UPDATE turns SET reply=%s WHERE reply IS NULL", (json.dumps(payload),))
+            slack.collect(db)
+    with connect() as db:
+        rows = db.execute("SELECT phase,spec FROM plans").fetchall()
+        assert len(rows) == 1 and rows[0]["phase"] == "awaiting_approval"
+        assert rows[0]["spec"]["tasks"][0]["project"] == "api"
+        assert db.execute("SELECT count(*) AS n FROM writers").fetchone()["n"] == 0
+        assert db.execute("SELECT body FROM outbox WHERE logical_key='invalid'").fetchone()

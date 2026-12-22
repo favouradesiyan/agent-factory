@@ -1,6 +1,6 @@
 # Security
 
-Agent Factory is in early development. The local demo assumes one trusted developer. It has no end-user authentication. Keep it on loopback, use disposable data and keep real credentials out of its environment. The worker should never have a Docker socket or a host checkout mounted.
+Agent Factory is in early development. The local demo assumes one trusted developer. The default simulator has no authentication. For networked installs require a strong operator token, TLS and restricted network access. See [integration boundaries](docs/integrations.md#trust-boundary). Keep it on loopback, use disposable data and keep real credentials out of its environment. The worker should never have a Docker socket or a host checkout mounted.
 
 ## Reporting a vulnerability
 

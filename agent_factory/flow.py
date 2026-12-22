@@ -18,10 +18,31 @@ def projects():
     return {k: Project.model_validate(v) for k, v in config.items()}
 
 
+def policy(plan):
+    """Freeze the non-secret targets a reviewer authorizes, including model bindings."""
+    if plan.runtime == "simulated":
+        return {}
+    configured = projects()
+    mapping = agents()
+    return {
+        "targets": {t.project: configured[t.project].model_dump() for t in plan.tasks},
+        "agents": {a: mapping[a] for a in (plan.planner, plan.implementer, plan.reviewer)},
+    }
+
+
+def check_policy(row, plan):
+    verify(plan)
+    if row["policy"] != policy(plan):
+        raise Blocked("agent or project binding changed, request a new plan")
+
+
 def verify(plan):
     if plan.runtime == "simulated":
         return
     allowed = projects()
+    keys = [name.upper().replace("-", "_") for name in allowed]
+    if len(set(keys)) != len(keys):
+        raise Blocked("project credential aliases collide")
     roles = agents()
     names = (plan.planner, plan.implementer, plan.reviewer)
     grants = json.loads(os.getenv("FACTORY_ROLES", "{}"))
@@ -46,8 +67,8 @@ def create(db, plan, key):
     spec = plan.model_dump()
     pid = uuid4()
     result = db.execute(
-        "INSERT INTO plans(id,spec,request_key) VALUES (%s,%s,%s) "
-        "ON CONFLICT (request_key) DO NOTHING RETURNING id", (pid, Jsonb(spec), key)
+        "INSERT INTO plans(id,spec,request_key,policy) VALUES (%s,%s,%s,%s) "
+        "ON CONFLICT (request_key) DO NOTHING RETURNING id", (pid, Jsonb(spec), key, Jsonb(policy(plan)))
     ).fetchone()
     if not result:
         prev = db.execute("SELECT id,spec FROM plans WHERE request_key=%s", (key,)).fetchone()
@@ -61,7 +82,7 @@ def create(db, plan, key):
 
 
 def inspect(db, pid):
-    plan = db.execute("SELECT id,spec,phase,revision,runs,deadline FROM plans WHERE id=%s",
+    plan = db.execute("SELECT id,spec,phase,revision,runs,deadline,policy FROM plans WHERE id=%s",
                       (pid,)).fetchone()
     if plan is None:
         raise LookupError("unknown plan")
@@ -92,7 +113,7 @@ def decide(db, pid, revision, action, actor):
         raise Blocked("stale decision or invalid transition")
     plan = Plan.model_validate(row["spec"])
     if phase == "running":
-        verify(plan)
+        check_policy(row, plan)
     db.execute("""
         UPDATE plans SET phase=%s, revision=revision+1,
         deadline=coalesce(deadline, now() + make_interval(mins => %s)) WHERE id=%s
@@ -105,8 +126,9 @@ def dispatch(db, row, plan, task, role, prompt):
         raise Blocked("run budget exhausted")
     wid = uuid4()
     db.execute(
-        "INSERT INTO work (id,create_key,run_id,agent,owner_plan) VALUES (%s,%s,%s,%s,%s)",
-        (wid, f"plan/{wid}", uuid4(), role if plan.runtime == "kora" else None, row["id"]),
+        "INSERT INTO work (id,create_key,run_id,agent,owner_plan,agent_type) VALUES (%s,%s,%s,%s,%s,%s)",
+        (wid, f"plan/{wid}", uuid4(), role if plan.runtime == "kora" else None, row["id"],
+         row["policy"].get("agents", {}).get(role)),
     )
     db.execute("INSERT INTO turns(work_id,position,content) VALUES (%s,1,%s)", (wid, prompt))
     db.execute("UPDATE plans SET runs=runs+1 WHERE id=%s", (row["id"],))
@@ -128,7 +150,9 @@ def result(db, wid):
         return None
     row = db.execute("SELECT w.hold,t.reply FROM work w JOIN turns t ON t.work_id=w.id "
                      "WHERE w.id=%s AND t.position=1", (wid,)).fetchone()
-    if row["hold"] and row["hold"] != "reconcile dispatch":
+    if row["hold"] == "reconcile dispatch":
+        return None
+    if row["hold"]:
         raise Blocked(row["hold"])
     return row["reply"]
 
@@ -314,7 +338,7 @@ def tick():
         db.execute("UPDATE plans SET wake_at=now()+interval '1 second' WHERE id=%s", (pid,))
         try:
             plan = Plan.model_validate(row["spec"])
-            verify(plan)
+            check_policy(row, plan)
             if row["expired"]:
                 raise Blocked("deadline exceeded")
             tasks = db.execute("SELECT * FROM tasks WHERE plan_id=%s", (pid,)).fetchall()

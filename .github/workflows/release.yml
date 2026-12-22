@@ -1,0 +1,74 @@
+name: Publish reviewed release
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  validate:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a tagged main commit with passing CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(gh run list --workflow ci.yml --branch main --event push --commit "$(git rev-parse HEAD)" --limit 1 --json conclusion --jq '.[0].conclusion')" = success
+          bash scripts/package.sh "${GITHUB_REF_NAME#v}"
+  publish:
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+      - uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965
+      - name: Publish immutable digests, SBOM and build provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          bash scripts/package.sh "$version"
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          image="ghcr.io/$owner/agent-factory"
+          chart="ghcr.io/$owner/charts/agent-factory"
+          bundle="ghcr.io/$owner/agent-factory-release"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          printf '%s' "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for package in "$image" "$chart" "$bundle"; do
+            if oras resolve "$package:$version"; then echo "Existing version"; exit 1; fi
+          done
+          docker buildx build --target runtime --provenance=mode=max --sbom=true \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --push -t "$image:$version" .
+          helm push "dist/agent-factory-$version.tgz" "oci://ghcr.io/$owner/charts"
+          img=$(oras resolve "$image:$version")
+          pkg=$(oras resolve "$chart:$version")
+          jq -n --arg version "$version" --arg source "$(git rev-parse HEAD)" \
+            --arg image "$image@$img" --arg chart "$chart@$pkg" \
+            --arg chart_sha256 "$(cut -d' ' -f1 dist/checksums.txt)" \
+            '{version:$version,source:$source,image:$image,chart:$chart,chart_sha256:$chart_sha256}' > release.json
+          oras push "$bundle:$version" release.json:application/json
+          for ref in "$image@$img" "$chart@$pkg" "$bundle@$(oras resolve "$bundle:$version")"; do
+            cosign sign --yes "$ref"
+            cosign verify "$ref" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
+            echo "- $ref" >> "$GITHUB_STEP_SUMMARY"
+          done

@@ -1,0 +1,59 @@
+{{- range $component := list "api" "worker" }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "af.name" $ }}-{{ $component }}
+spec:
+  replicas: {{ (index $.Values $component).replicas }}
+  selector:
+    matchLabels: &labels
+      app.kubernetes.io/instance: {{ $.Release.Name | quote }}
+      app.kubernetes.io/name: agent-factory
+      app.kubernetes.io/component: {{ $component }}
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      {{- include "af.pod" $ | nindent 6 }}
+      containers:
+        - name: {{ $component }}
+          {{- include "af.container" $ | nindent 10 }}
+          envFrom:
+            {{- with $.Values.config.existingConfigMap }}
+            - configMapRef:
+                name: {{ . | quote }}
+            {{- end }}
+            - secretRef:
+                name: {{ required "set the existing API and worker Secret names" (index $.Values.secrets (printf "%sExistingSecret" $component)) | quote }}
+          {{- if eq $component "api" }}
+          command: ["python","-m","uvicorn","agent_factory.api:app","--host","0.0.0.0","--port","8000"]
+          ports:
+            - name: http
+              containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 10
+          env:
+            - name: FACTORY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.secrets.apiExistingSecret | quote }}
+                  key: FACTORY_TOKEN
+          {{- else }}
+          command: ["python","-m","agent_factory.worker"]
+          livenessProbe:
+            exec:
+              command: ["python","-c","import time, os; assert time.time() - os.stat('/tmp/heartbeat').st_mtime < 150"]
+            initialDelaySeconds: 30
+            timeoutSeconds: 5
+            periodSeconds: 30
+          {{- end }}
+{{- end }}

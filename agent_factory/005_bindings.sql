@@ -1,0 +1,2 @@
+ALTER TABLE plans ADD COLUMN IF NOT EXISTS policy jsonb NOT NULL DEFAULT '{}';
+ALTER TABLE work ADD COLUMN IF NOT EXISTS agent_type text;

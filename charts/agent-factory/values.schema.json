@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": {
+          "type": "string",
+          "minLength": 1
+        },
+        "digest": {
+          "type": "string"
+        }
+      }
+    },
+    "api": {
+      "$ref": "#/definitions/deployment"
+    },
+    "worker": {
+      "$ref": "#/definitions/deployment"
+    },
+    "localFixture": {
+      "type": "boolean"
+    },
+    "config": {
+      "type": "object",
+      "properties": {
+        "existingConfigMap": {
+          "type": "string"
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "resources": {
+      "type": "object"
+    },
+    "secrets": {
+      "type": "object",
+      "properties": {
+        "apiExistingSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workerExistingSecret": {
+          "type": "string",
+          "minLength": 1
+        },
+        "migrationExistingSecret": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  },
+  "definitions": {
+    "deployment": {
+      "type": "object",
+      "properties": {
+        "replicas": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      }
+    }
+  }
+}

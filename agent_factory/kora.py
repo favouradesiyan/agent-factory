@@ -70,7 +70,7 @@ def advance(client):
     """Perform one poll or a single dispatch. A crash during POST leaves a durable hold."""
     with connect() as db:
         job = db.execute("""
-            SELECT w.id, w.agent, w.remote_id, w.cursor_seq, t.position,
+            SELECT w.id, w.agent, w.agent_type, w.remote_id, w.cursor_seq, t.position,
                    t.content, t.attempt, t.sent_at,
                    t.sent_at < now() - interval '30 minutes' AS overdue
             FROM work w JOIN turns t ON t.work_id = w.id
@@ -91,8 +91,13 @@ def advance(client):
         run = job["remote_id"]
         db.execute("UPDATE work SET poll_after = now() + interval '2 seconds' WHERE id=%s", (wid,))
         agent = agents().get(job["agent"])
-        if not agent or job["overdue"]:
-            reason = "run deadline exceeded" if agent else "agent no longer allowed"
+        if not agent or agent != job["agent_type"] or job["overdue"]:
+            if not job["agent_type"]:
+                reason = "historical binding required"
+            elif not agent or agent != job["agent_type"]:
+                reason = "agent no longer allowed"
+            else:
+                reason = "run deadline exceeded"
             db.execute("UPDATE work SET hold=%s WHERE id=%s", (reason, wid))
             return True
         if job["sent_at"]:

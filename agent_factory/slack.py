@@ -11,11 +11,11 @@ from uuid import uuid4
 import httpx
 from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from pydantic import ValidationError
 
 from . import flow
 from .db import connect
-from .plan import Plan
+from .plan import Plan, Task
+from .kora import agents
 
 
 def decode(raw, headers):
@@ -62,6 +62,46 @@ def notify(db, thread, key, text):
     """, (uuid4(), thread, key, text[:3500]))
 
 
+def summary(pid, spec):
+    head = f"Plan {pid} · {spec.runtime} · revision 1\n"
+    detail = "\n".join(f"{t.id} in {t.project}, after {', '.join(t.needs) or 'none'}: {t.request}"
+                       for t in spec.tasks)
+    roles = (f"\nAgents: {spec.planner}, {spec.implementer}, {spec.reviewer}. "
+             f"Limits: {spec.max_runs} runs, {spec.max_repairs} repairs per task, "
+             f"{spec.timeout_minutes} minutes, {spec.parallelism} parallel tasks.")
+    if len(head + detail + roles) > 3300:
+        return head + "Plan too long for Slack. Review and approve through the private API."
+    return head + detail + roles + "\nReview all tasks before replying approve 1 or cancel 1."
+
+
+def propose(db):
+    """Turn an isolated planner's plain JSON into a proposal, never an approval."""
+    row = db.execute("""
+        SELECT s.id, s.work_id, s.brief_projects, t.reply
+        FROM slack_threads s JOIN turns t ON t.work_id=s.work_id AND t.position=1
+        WHERE cardinality(s.brief_projects)>0 AND t.reply IS NOT NULL
+        LIMIT 1 FOR UPDATE OF s SKIP LOCKED
+    """).fetchone()
+    if not row:
+        return
+    tid = row["id"]
+    try:
+        body = json.loads(row["reply"])
+        if not isinstance(body, dict) or set(body) != {"tasks"}:
+            raise ValueError
+        spec = Plan(runtime="kora", tasks=body["tasks"])
+        if any(task.project not in row["brief_projects"] for task in spec.tasks):
+            raise ValueError
+        pid = flow.create(db, spec, f"proposal:{tid}")
+    except (ValueError, flow.Blocked, TypeError):
+        db.execute("UPDATE slack_threads SET brief_projects='{}' WHERE id=%s", (tid,))
+        notify(db, tid, "invalid", "No plan was authorized. Send a new brief with approved projects.")
+        return
+    db.execute("UPDATE slack_threads SET work_id=NULL,plan_id=%s,brief_projects=NULL WHERE id=%s",
+               (pid, tid))
+    notify(db, tid, "plan", summary(pid, spec))
+
+
 def ingest(data):
     event = data.get("event", {})
     team, eid = data.get("team_id"), data.get("event_id")
@@ -102,20 +142,42 @@ def ingest(data):
                 return
         if not thread:
             tid, wid, pid = uuid4(), None, None
-            if text.startswith("plan "):
+            scope = None
+            if text.startswith(("plan ", "edit ")):
                 try:
-                    spec = Plan.model_validate_json(text[5:])
+                    if text.startswith("edit "):
+                        project, request = text[5:].split(" ", 1)
+                        spec = Plan(runtime="kora" if agents() else "simulated",
+                                    tasks=[Task(id="edit", project=project, request=request)])
+                    else:
+                        spec = Plan.model_validate_json(text[5:])
                     pid = flow.create(db, spec, f"slack:{tid}")
-                except (ValidationError, flow.Blocked):
+                except (ValueError, flow.Blocked):
                     return
             else:
                 wid = uuid4()
-                db.execute("INSERT INTO work(id,create_key,run_id,agent) VALUES (%s,%s,%s,%s)",
-                           (wid, f"slack:{tid}", uuid4(), os.getenv("KORA_READER") or None))
-            db.execute("INSERT INTO slack_threads(id,team,channel,root,owner_id,work_id,plan_id) "
-                       "VALUES (%s,%s,%s,%s,%s,%s,%s)", (tid, *key, user, wid, pid))
+                reader = os.getenv("KORA_READER") or None
+                if text.startswith("brief "):
+                    parts = text[6:].split(" ", 1)
+                    if len(parts) != 2:
+                        return
+                    scope = parts[0].split(",")
+                    grants = json.loads(os.getenv("FACTORY_ROLES", "{}"))
+                    if ("planner" not in agents() or "planner" not in grants.get("planner", [])
+                            or not set(scope).issubset(flow.projects())):
+                        return
+                    reader = "planner"
+                    text = ("Plan only. Return plain JSON with one key tasks, an array of objects "
+                            "with id, project, request and needs (an array of prerequisite ids). "
+                            "Use short lowercase IDs. Allowed project aliases: " + parts[0]
+                            + ". Do not modify code. Request: " + parts[1])
+                db.execute("INSERT INTO work(id,create_key,run_id,agent,agent_type) "
+                           "VALUES (%s,%s,%s,%s,%s)",
+                           (wid, f"slack:{tid}", uuid4(), reader, agents().get(reader)))
+            db.execute("INSERT INTO slack_threads(id,team,channel,root,owner_id,work_id,plan_id,brief_projects) "
+                       "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", (tid, *key, user, wid, pid, scope))
             if pid:
-                notify(db, tid, "plan", f"Plan {pid} awaits review. Reply approve 1 or cancel 1.")
+                notify(db, tid, "plan", summary(pid, spec))
                 return
         else:
             tid, wid, pid = thread["id"], thread["work_id"], thread["plan_id"]
@@ -123,12 +185,19 @@ def ingest(data):
                 command = re.fullmatch(r"(approve|pause|resume|cancel) ([0-9]{1,9})", text)
                 if command:
                     try:
+                        if command[1] == "approve":
+                            report = flow.inspect(db, pid)
+                            if "too long for Slack" in summary(pid, Plan.model_validate(report["spec"])):
+                                raise flow.Blocked("API review required")
                         flow.decide(db, pid, int(command[2]), command[1], f"{team}/{user}")
                     except flow.Blocked:
                         notify(db, tid, eid, "Decision rejected. Reply status for the current revision.")
                         return
                 report = flow.inspect(db, pid)
                 notify(db, tid, eid, f"Plan {pid} is {report['phase']}, revision {report['revision']}.")
+                return
+            if thread["brief_projects"] is not None:
+                notify(db, tid, eid, "Await the proposal or start a new thread.")
                 return
             if text == "status":
                 item = db.execute("SELECT hold FROM work WHERE id=%s", (wid,)).fetchone()
@@ -147,9 +216,10 @@ def ingest(data):
 
 
 def collect(db):
+    propose(db)
     for row in db.execute("""
         SELECT s.id, t.position, t.reply FROM slack_threads s JOIN turns t ON s.work_id=t.work_id
-        WHERE t.reply IS NOT NULL AND NOT EXISTS (
+        WHERE s.brief_projects IS NULL AND t.reply IS NOT NULL AND NOT EXISTS (
           SELECT 1 FROM outbox o WHERE o.thread=s.id AND o.logical_key='turn/'||t.position
         ) ORDER BY t.position LIMIT 50
     """):

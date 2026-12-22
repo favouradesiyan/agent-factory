@@ -1,0 +1,87 @@
+# Integration guide
+
+The default Compose configuration enables only the simulator. Run `make dev`, `make test`, `make smoke` and `make project` before configuring external systems. The tests use synthetic data. The Git hosts, Slack, Kora and model access have no live acceptance claim.
+
+## Trust boundary
+
+Run one installation per trust domain. There is **one operator credential** for the whole API. Anyone with that token can see all conversations and approve all plans. Do not give it to agents, browsers on shared devices or Slack users. Set a nonempty `FACTORY_TOKEN` before allowing any network access. Use HTTPS. Only the signed Slack callback belongs on a public route. Protect every other path at ingress and restrict egress from both deployments. Work items contain raw user text and model output. Define retention, encrypted backups and logging rules before collecting sensitive information.
+
+The default demo binds to loopback with no token. Configuring agents or Slack without a factory token closes the work API. The chart requires an API token. Outside the local demo, provision distinct API, worker and migration database users with appropriate grants. Neither runtime needs schema ownership.
+
+| Setting | Process | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | Each process | PostgreSQL DSN. Provide separately via secrets. |
+| `FACTORY_TOKEN` | API | Single operator bearer token. |
+| `KORA_AGENTS` | Both | JSON map from allowed aliases to active Kora agent type IDs. |
+| `KORA_READER` | Both | Read-only chat alias. Use `reader` explicitly for Slack. Without a reader Slack uses the simulator. |
+| `KORA_URL`, `KORA_TOKEN` | Worker | HTTPS service prefix immediately before `/api/v1/runs` and a scoped tenant access token. |
+| `FACTORY_ROLES`, `FACTORY_PROJECTS` | Both | Role and repository allowlists. Examples below. |
+| `FORGE_TOKEN_WEB` | Worker | Repository API credential for alias `web`. Use uppercase and replace hyphens with underscores. Never configure aliases that normalize to the same name. |
+| `SLACK_SIGNING_SECRET` | API | Verifies requests against the raw body and timestamp. |
+| `SLACK_BOT_TOKEN` | Worker | Posts replies to approved threads. |
+| `SLACK_ALLOW` | Both | Comma-separated exact `team/channel/user` entries. Empty denies everyone. |
+
+Use a secret manager for credentials. Supply non-secret maps through deployment configuration. Do not check a live .env file into Git.
+
+## Kora
+
+The client targets the [Kora agent routes](https://github.com/runkora/kora/blob/v0.14.0-rc.16/backend/internal/agents/server.go) inspected at `v0.14.0-rc.16`. Verify the routes and credentials on the version you install. The compatibility example in `examples/kora` is applied separately by the Kora operator. It is unnecessary for installations that already have an appropriate provider. The factory never needs provider keys.
+
+1. Create an isolated tenant. Configure a read-only chat agent with its own model, quota and repository scopes. Grant the factory only the Kora operations needed for starting and continuing runs, reading status and reading recorded events. For plan writers, grant permission to terminate the specific run.
+2. Populate `KORA_AGENTS`, `KORA_READER`, the API operator token and the worker endpoint and token. To select Kora for a single request include `"agent":"reader"` in the work body. Omission uses the simulator.
+3. Confirm a reply and follow-up with a disposable project. Check that prohibited tools fail. For projects configure separate planner, writer and reviewer agents. Their Kora grants must enforce read-only review and writer isolation. Distinct agent IDs alone cannot guarantee different underlying models.
+4. Apply provider spend limits in Kora. The factory separately limits reserved role runs, concurrent tasks, per-task repairs and project duration. After a plan writer returns its answer and becomes idle, the coordinator requests termination and checks the same run again before inspecting its branch. A natural completion also qualifies. An unexpected termination or uncertain shutdown blocks the task. Ordinary chat sessions remain available for follow-ups. An answer alone never establishes that a writer stopped.
+
+The worker polls saved events by sequence number. This path does not require a tenant-wide event stream. It ignores partial answers, thinking and tool payloads. An expired chat can start a successor using the previous exchange, bounded to 4,000 characters. Use one controller per run. The worker stores an attempt ID before each send. A lost response leaves a reconciliation hold. See [recovery](operations.md).
+
+## Project configuration
+
+These example maps are synthetic. Only the worker receives repository credentials. The Git host client currently supports GitHub.com and GitLab.com. The Kora writer must have its own narrowly scoped repository access. Protect default branches and CI secrets at the Git host.
+
+```json
+{
+  "KORA_AGENTS": {"reader": "type-1", "planner": "type-2", "builder": "type-3", "reviewer": "type-4"},
+  "FACTORY_ROLES": {"planner": ["planner"], "implementer": ["builder"], "reviewer": ["reviewer"]},
+  "FACTORY_PROJECTS": {
+    "web": {"provider": "github", "path": "example/web", "id": 101, "base": "main", "checks": ["unit"]},
+    "ops": {"provider": "gitlab", "path": "example/platform/ops", "id": 102, "base": "main", "checks": ["lint"]}
+  }
+}
+```
+
+Serialize each inner map as a separate environment value. GitHub checks are Check Runs. GitLab checks are jobs from the latest pipeline on the specified branch and SHA. Configure trusted, unique check names and restrict who can emit them. Missing or duplicate results wait. Projects with more than 100 checks or jobs may require pagination before qualification. Review-bot comments are advisory only. The coordinator never interprets a public comment as permission to modify a repository.
+
+Submit a plan with `POST /v1/factory/plans` and a fresh `Idempotency-Key`.
+
+```json
+{
+  "runtime": "simulated",
+  "tasks": [
+    {"id": "endpoint", "project": "web", "request": "Expose a readiness check"},
+    {"id": "probe", "project": "ops", "request": "Configure readiness probes", "needs": ["endpoint"]}
+  ],
+  "planner": "planner",
+  "implementer": "builder",
+  "reviewer": "reviewer",
+  "max_runs": 12,
+  "parallelism": 2,
+  "max_repairs": 1,
+  "timeout_minutes": 30
+}
+```
+
+Read the returned `status_url`. Review the tasks and role choices before posting `{"action":"approve","revision":1}` to its `/decisions` suffix. Pause, resume and cancel use the same endpoint and current revision. Decisions change the revision. A stale revision returns 409. A plan is immutable. Cancel and resubmit under a fresh request key for changed requirements once outstanding writers have stopped.
+
+Selecting `kora` permits repository writes after approval. A task creates its own branch. Each dependent receives the reviewed prerequisite branches, commits and draft links. Within one repository it starts from the last prerequisite in dependency order and targets that branch with a stacked draft. For parallel prerequisites, include all their reviewed commits in the new branch. The worker verifies ancestry using GitHub compare or GitLab merge base and blocks a moved or missing prerequisite. Keep prerequisite branches available until review finishes. Across repositories the agent receives the reference data while starting from its own configured base. Coordinate deployment order separately. All merges remain manual. Each recorded review applies only to its observed base and head. Recheck both and CI before merging, including after the factory has finished.
+
+## Slack
+
+Subscribe the app to `app_mention` and `message.im`. Add `message.channels` or `message.groups` for unmentioned replies in the corresponding channel types. Grant matching history scopes, `app_mentions:read`, `im:history` and `chat:write` as appropriate. Invite the bot only to approved channels. Set the URL to `/hooks/slack/events`. Disable competing Kora Slack triggers for those events.
+
+- An allowed mention or DM starts a conversation. Reply in its original thread without another mention. Send `status` for pending turns.
+- Send `edit web Cover the timeout case` to propose one task. This selects the simulator without agent bindings and Kora when agents are configured. The proposal shows the runtime, tasks and limits before approval.
+- With a read-only Kora planner, send `brief web,ops Add a readiness endpoint and configure its probe`. The planner proposes a dependency graph. The service validates the result and rejects additional repositories, unknown dependencies, cycles or extra fields. No writer starts until the owner approves. A long plan requires review through the private API.
+- To start a project, send `plan ` followed by a plain JSON plan as a single message. A minimal example is `plan {"tasks":[{"id":"demo","project":"web","request":"Check startup"}]}`. Avoid Slack rich formatting. Review the posted request before replying `approve 1`. Send `status`, `pause 2`, `resume 3` or `cancel 4` using the actual revision.
+- Only the original sender in the same workspace, channel and root thread may steer the conversation. Channel membership still controls who can read a response. Everyone on the allowlist can submit plans for the configured project set. Use separate deployments for different project permissions.
+
+Slack input deduplication and delivery retries use PostgreSQL. The outbox is at-least-once. A crash after Slack accepts a message can result in a duplicate notification. Keep responses suitable for the entire channel.

@@ -22,15 +22,38 @@ jobs:
             test -s "$file"
           done
           git diff --check HEAD^1 HEAD
+      - name: Exercise release packaging without publishing
+        run: bash scripts/package.sh 0.1.0-ci
       - name: Test against isolated PostgreSQL
         run: make test
       - name: Start demo
         run: make dev
       - name: Exercise replay and restart
         run: make smoke
+      - name: Run a dependent project handoff
+        run: make project
       - name: Show diagnostics on failure
         if: failure()
         run: docker compose logs --tail 80
       - name: Stop demo
         if: always()
         run: docker compose down
+
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: helm lint charts/agent-factory -f tests/helm-values.yaml
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          cluster_name: factory-ci
+      - name: Install, exercise and roll back the chart
+        run: bash scripts/kind-smoke.sh
+      - name: Diagnose cluster failure
+        if: failure()
+        run: |
+          kubectl get pods
+          kubectl get events --sort-by=.metadata.creationTimestamp | tail -40
