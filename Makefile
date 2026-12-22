@@ -17,3 +17,6 @@ smoke:
 
 down:
 	docker compose down
+.PHONY: project
+project:
+	docker compose exec -T api python scripts/project-smoke.py

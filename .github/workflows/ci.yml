@@ -22,12 +22,16 @@ jobs:
             test -s "$file"
           done
           git diff --check HEAD^1 HEAD
+      - name: Exercise release packaging without publishing
+        run: bash scripts/package.sh 0.1.0-ci
       - name: Test against isolated PostgreSQL
         run: make test
       - name: Start demo
         run: make dev
       - name: Exercise replay and restart
         run: make smoke
+      - name: Run a dependent project handoff
+        run: make project
       - name: Show diagnostics on failure
         if: failure()
         run: docker compose logs --tail 80
