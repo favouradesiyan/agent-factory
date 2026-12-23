@@ -207,3 +207,93 @@ def test_unknown_start_is_never_replayed(waiting):
         assert db.execute("SELECT hold FROM work WHERE agent='builder'").fetchone()[
             "hold"] == "reconcile dispatch"
         assert db.execute("SELECT count(*) AS n FROM writers").fetchone()["n"] == 1
+
+
+def test_ready_evidence_is_fenced_after_transport_error(waiting):
+    waiting["phase"] = "ready"
+    poll(waiting)
+    waiting["unavailable"] = True
+    poll(waiting)
+    retry(waiting)
+    assert not waiting["starts"]
+
+
+def test_two_plans_release_only_cancelled_consumer(waiting, client):
+    s = waiting
+    first = client.get(s["path"]).json()
+    second = client.post("/v1/factory/plans", json=first["spec"],
+                         headers={"Idempotency-Key": "other"}).json()["status_url"]
+    assert client.post(second + "/decisions", json={"action": "approve", "revision": 1}).is_success
+    # Select the new plan while the original builder is waiting.
+    with connect() as db:
+        db.execute("UPDATE plans SET wake_at=now()+interval '1 hour' WHERE id=%s", (first["id"],))
+    assert flow.tick()
+    with connect() as db:
+        db.execute("UPDATE turns SET reply='plan' WHERE work_id IN "
+                   "(SELECT id FROM work WHERE agent='planner')")
+        db.execute("UPDATE plans SET wake_at=now() WHERE id<>%s", (first["id"],))
+        db.execute("UPDATE work SET poll_after=now()+interval '1 hour' WHERE owner_plan=%s",
+                   (first["id"],))
+    assert flow.tick()
+    assert kora.advance(s["runtime"])
+    with connect() as db:
+        leases = db.execute("SELECT l.lease_id,w.owner_plan FROM capacity_leases l "
+                            "JOIN work w ON w.id=l.work_id").fetchall()
+    assert len({r["lease_id"] for r in leases}) == 2
+    first_id = next(r["lease_id"] for r in leases if str(r["owner_plan"]) == first["id"])
+    assert readiness.reconcile(s["transport"])
+    assert readiness.reconcile(s["transport"])
+    assert client.post(s["path"] + "/decisions", json={"action": "cancel", "revision": 2}).is_success
+    with connect() as db:
+        db.execute("UPDATE capacity_leases SET due=now()-interval '1 hour' WHERE lease_id=%s", (first_id,))
+    assert readiness.reconcile(s["transport"])
+    assert s["requests"][-1] == ("DELETE", f"/v1/leases/{first_id}")
+    assert client.get(second).json()["capacity"][0]["state"] == "warming"
+
+
+def test_stale_review_is_not_started(waiting, client, monkeypatch):
+    s = waiting
+    s["phase"] = "ready"
+    poll(s)
+    retry(s)
+    with connect() as db:
+        db.execute("UPDATE turns SET reply='built' WHERE reply IS NULL")
+    monkeypatch.setattr(flow, "writer_stopped", lambda *args: True)
+    tick()
+    poll(s)
+    tick()
+    retry(s)
+    s["checks"] = "failed"
+    poll(s)
+    retry(s)
+    tick()
+    assert s["starts"] == ["b"]
+    assert client.get(s["path"]).json()["phase"] == "blocked"
+
+
+def test_slack_uses_frozen_approval_and_reports_wait(waiting, client):
+    report = client.get(waiting["path"]).json()
+    assert report["capacity"][0]["state"] == "requested"
+    with connect() as db:
+        db.execute("INSERT INTO slack_threads(id,team,channel,root,owner_id,plan_id) "
+                   "VALUES (gen_random_uuid(),'T','C','1','U',%s)", (report["id"],))
+        slack.collect(db)
+        slack.collect(db)
+        notes = [r["body"] for r in db.execute("SELECT body FROM outbox")]
+    assert sum("capacity waiting" in n for n in notes) == 1
+    assert all("capacity.invalid" not in n and "private text" not in n for n in notes)
+
+
+def test_worker_crash_reclaims_same_id_and_fences_old_response(waiting):
+    s = waiting
+    with connect() as db:
+        abandoned = readiness.claim(db)
+    with connect() as db:
+        db.execute("UPDATE capacity_leases SET claimed_until=now()-interval '1 second'")
+    assert readiness.reconcile(s["transport"])
+    assert s["requests"] == [("PUT", f"/v1/leases/{abandoned['lease_id']}")]
+    with connect() as db:
+        readiness.finish(db, abandoned, "PUT", None, "capacity failed")
+        assert db.execute("SELECT state FROM capacity_leases").fetchone()["state"] == "warming"
+    retry(s)
+    assert not s["starts"]

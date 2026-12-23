@@ -28,7 +28,8 @@ def admit(db, job, owner, client, plan):
     if binding:
         lease = db.execute("SELECT * FROM capacity_leases WHERE work_id=%s FOR UPDATE",
                            (wid,)).fetchone()
-        if lease and (lease["state"] != "ready" or lease["revision"] != owner["revision"]):
+        if lease and (lease["state"] != "ready" or lease["ticket"]
+                      or lease["revision"] != owner["revision"]):
             return False
 
     flow.reserve_cost(db, pid, wid, job["agent_type"], client, plan.max_cost_cents)
@@ -146,7 +147,10 @@ def finish(db, row, method, evidence, error):
         if now >= row["deadline"]:
             error = "capacity wait expired"
     if error == "retry" and row["failures"] < 4:
-        schedule("releasing" if method == "DELETE" else row["state"],
+        retry_state = "releasing" if method == "DELETE" else row["state"]
+        if retry_state == "ready":
+            retry_state = "warming"  # A failed refresh invalidates prior readiness.
+        schedule(retry_state,
                  2 ** row["failures"] + uniform(0, 1), row["failures"] + 1)
         return
     if error:
@@ -155,7 +159,8 @@ def finish(db, row, method, evidence, error):
             # Remote TTL is the last resort for uncertain starts and failed cleanup.
             # Do not terminate a writer or discard its existing dispatch hold.
             db.execute("DELETE FROM capacity_leases WHERE work_id=%s", (wid,))
-            flow.record(db, pid, "capacity_unconfirmed", row["name"], reason=reason)
+            flow.record(db, pid, "capacity_unconfirmed", row["name"],
+                        reason=reason, lease_id=str(row["lease_id"]), work_id=str(wid))
         else:
             schedule("releasing")
             db.execute("UPDATE work SET hold=%s WHERE id=%s AND hold IS NULL", (reason, wid))

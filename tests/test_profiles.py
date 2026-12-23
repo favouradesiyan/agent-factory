@@ -73,3 +73,48 @@ def test_no_prompt_or_identity_in_request(monkeypatch):
         if method != "DELETE":
             assert response.state == "warming"
     assert calls == ["PUT", "GET", "DELETE"]
+
+
+def test_unknown_profile_alias_blocks(configured, monkeypatch):
+    monkeypatch.setenv("CAPACITY_PROFILES", json.dumps({"biulder": PROFILE}))
+    with pytest.raises(Blocked, match="unknown capacity alias"):
+        flow.policy(configured)
+
+
+@pytest.mark.parametrize("bad", ["http://example.invalid", "https://user:pass@example.invalid",
+                                 "https://example.invalid/path", "https://example.invalid?x=1"])
+def test_worker_requires_https_origin(monkeypatch, bad):
+    from uuid import uuid4
+    monkeypatch.setenv("CAPACITY_URL", bad)
+    monkeypatch.setenv("CAPACITY_TOKEN", "fixture")
+    with pytest.raises(Blocked):
+        request("PUT", uuid4(), PROFILE, httpx.MockTransport(lambda req: pytest.fail("sent")))
+
+
+@pytest.mark.parametrize("code", [200, 302, 401, 409])
+def test_never_follow_redirects_or_echo_errors(monkeypatch, code):
+    from uuid import uuid4
+    monkeypatch.setenv("CAPACITY_URL", "https://capacity.invalid")
+    monkeypatch.setenv("CAPACITY_TOKEN", "fixture")
+
+    def handle(req):
+        assert req.url.host == "capacity.invalid"
+        return httpx.Response(code, text="sensitive", headers={"Location": "https://other.invalid"})
+
+    with pytest.raises(Blocked) as exc:
+        request("GET", uuid4(), PROFILE, httpx.MockTransport(handle))
+    assert "sensitive" not in str(exc.value)
+
+
+def test_worker_reconciles_even_when_other_steps_are_idle(monkeypatch):
+    from agent_factory import worker
+
+    calls = []
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.setattr(worker, "tick", lambda: False)
+    monkeypatch.setattr(worker, "process_one", lambda: False)
+    monkeypatch.setattr(worker, "advance", lambda client: False)
+    monkeypatch.setattr(worker.readiness, "reconcile", lambda: calls.append("lease") or True)
+    assert not worker.run_once(None)
+    assert worker.run_once(object())
+    assert calls == ["lease"]

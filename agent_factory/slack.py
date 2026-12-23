@@ -200,7 +200,10 @@ def ingest(data):
                         notify(db, tid, eid, "Decision rejected. Reply status for the current revision.")
                         return
                 report = flow.inspect(db, pid)
-                notify(db, tid, eid, f"Plan {pid} is {report['phase']}, revision {report['revision']}.")
+                status = f"Plan {pid} is {report['phase']}, revision {report['revision']}."
+                for lease in report.get("capacity", []):
+                    status += f" {lease['agent']} capacity {lease['state']}."
+                notify(db, tid, eid, status)
                 return
             if thread["brief_projects"] is not None:
                 notify(db, tid, eid, "Await the proposal or start a new thread.")

@@ -4,8 +4,8 @@ import os
 from time import sleep
 from pathlib import Path
 
+from . import readiness
 from .kora import Kora, advance, agents
-
 from .db import connect
 from .flow import tick
 from .slack import deliver
@@ -43,16 +43,20 @@ def process_one():
         return True
 
 
+def run_once(client):
+    changed = tick()
+    changed |= process_one()
+    if client:
+        changed |= advance(client)
+        changed |= readiness.reconcile()
+    if os.getenv("SLACK_BOT_TOKEN"):
+        changed |= deliver()
+    return changed
+
+
 if __name__ == "__main__":
     client = Kora(os.environ["KORA_URL"], os.environ["KORA_TOKEN"]) if agents() else None
     while True:
         Path("/tmp/heartbeat").touch()
-        changed = tick()
-        changed |= process_one()
-        if client:
-            changed |= advance(client)
-            changed |= readiness.reconcile()
-        if os.getenv("SLACK_BOT_TOKEN"):
-            changed |= deliver()
-        if not changed:
+        if not run_once(client):
             sleep(0.5)

@@ -69,6 +69,7 @@ Agent Factory coordinates tasks and preserves conversations. Configure [Kora](ht
 
 - [Architecture](docs/architecture.md)
 - [Kora, project API, Slack and Git host configuration](docs/integrations.md)
+- [Optional capacity for builders and reviewers](docs/capacity.md)
 - [Kubernetes installation and recovery](docs/operations.md)
 - [Release checklist](docs/release.md)
 - [Optional account-backed execution assessment](docs/account-access.md)

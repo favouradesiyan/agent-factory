@@ -93,6 +93,11 @@ def inspect(db, pid):
         "SELECT name,phase,work_id,repairs,evidence FROM tasks WHERE plan_id=%s ORDER BY name",
         (pid,),
     ).fetchall()
+    if plan["policy"].get("capacity"):
+        plan["capacity"] = db.execute("""
+            SELECT w.agent,l.state,l.deadline,l.expires_at FROM capacity_leases l
+            JOIN work w ON w.id=l.work_id WHERE w.owner_plan=%s ORDER BY w.id
+        """, (pid,)).fetchall()
     plan["history"] = db.execute(
         "SELECT seq,task,action,details,recorded_at FROM history WHERE plan_id=%s ORDER BY seq",
         (pid,),

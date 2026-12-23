@@ -1,5 +1,6 @@
 """Operator-selected capacity profiles and the worker-only v1 lease client."""
 
+import json
 import os
 from typing import Literal
 from uuid import UUID
@@ -33,6 +34,11 @@ def selected(plan):
         config = _profiles.validate_json(os.environ.get("CAPACITY_PROFILES", "{}"))
     except ValueError:
         raise Blocked("invalid capacity configuration") from None
+    if config:
+        grants = json.loads(os.getenv("FACTORY_ROLES", "{}"))
+        permitted = set(grants.get("implementer", [])) | set(grants.get("reviewer", []))
+        if config.keys() - permitted:
+            raise Blocked("unknown capacity alias")
     return {alias: config[alias].model_dump() for alias in (plan.implementer, plan.reviewer)
             if alias in config}
 
