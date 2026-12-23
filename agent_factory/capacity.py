@@ -29,7 +29,7 @@ class Evidence(Strict):
 _profiles = TypeAdapter(dict[Name, Profile])
 
 
-def selected(plan):
+def selected(routes):
     try:
         config = _profiles.validate_json(os.environ.get("CAPACITY_PROFILES", "{}"))
     except ValueError:
@@ -39,7 +39,8 @@ def selected(plan):
         permitted = set(grants.get("implementer", [])) | set(grants.get("reviewer", []))
         if config.keys() - permitted:
             raise Blocked("unknown capacity alias")
-    return {alias: config[alias].model_dump() for alias in (plan.implementer, plan.reviewer)
+    return {alias: config[alias].model_dump() for route in routes
+            for alias in (route["implementer"], route["reviewer"])
             if alias in config}
 
 

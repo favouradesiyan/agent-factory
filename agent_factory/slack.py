@@ -69,6 +69,14 @@ def summary(pid, spec, policy=None):
     roles = (f"\nAgents: {spec.planner}, {spec.implementer}, {spec.reviewer}. "
              f"Limits: {spec.max_runs} runs, {spec.max_repairs} repairs per task, "
              f"{spec.timeout_minutes} minutes, {spec.parallelism} parallel tasks.")
+    routes = (policy or {}).get("task_roles", {})
+    if routes:
+        for task in spec.tasks:
+            route = routes[task.id]
+            roles += (f"\n{task.id} · planner {route['planner']}, implementer {route['implementer']}, "
+                      f"reviewer {route['reviewer']}.")
+    if routes and spec.runtime == "kora" and spec.max_cost_cents is None:
+        roles += " No plan spending cap."
     for alias, binding in (policy or {}).get("capacity", {}).items():
         roles += (f"\n{alias} needs {binding['profile']} at {binding['revision']} "
                   f"(wait up to {binding['max_wait_seconds']}s).")
@@ -95,7 +103,8 @@ def propose(db):
         if not isinstance(body, dict) or set(body) != {"tasks"}:
             raise ValueError
         spec = Plan(runtime="kora", tasks=body["tasks"])
-        if any(task.project not in row["brief_projects"] for task in spec.tasks):
+        # Model-generated briefs may propose tasks but never choose executors.
+        if any(task.roles or task.project not in row["brief_projects"] for task in spec.tasks):
             raise ValueError
         pid = flow.create(db, spec, f"proposal:{tid}")
     except (ValueError, flow.Blocked, TypeError):

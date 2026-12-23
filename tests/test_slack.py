@@ -87,11 +87,13 @@ def test_planner_proposal_cannot_expand_scope(client, monkeypatch):
         key: {"provider": "github", "id": idx, "path": "demo/" + key, "checks": ["unit"]}
         for idx, key in enumerate(["api", "admin"], 1)
     }))
-    for idx, target in enumerate(["api", "admin"], 1):
+    for idx, target in enumerate(["api", "admin", "api"], 1):
         post(client, f"event-{idx}", dict(channel="C", user="U", type="app_mention",
                                          text="brief api Improve readiness", ts=f"{idx}.1"))
         with connect() as db:
             payload = {"tasks": [{"id": "one", "project": target, "request": "Add tests"}]}
+            if idx == 3:
+                payload["tasks"][0]["roles"] = {"implementer": "builder"}
             db.execute("UPDATE turns SET reply=%s WHERE reply IS NULL", (json.dumps(payload),))
             slack.collect(db)
     with connect() as db:

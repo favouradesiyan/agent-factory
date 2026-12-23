@@ -21,15 +21,19 @@ def projects():
 
 def policy(plan):
     """Freeze the non-secret targets a reviewer authorizes, including model bindings."""
+    routes = plan.task_roles()
+    snapshot = {"task_roles": routes} if routes else {}
     if plan.runtime == "simulated":
-        return {}
+        return snapshot
     configured = projects()
     mapping = agents()
-    profiles = capacity.selected(plan)
+    profiles = capacity.selected(routes.values() or [plan.defaults()])
     return {
+        **snapshot,
         **({"capacity": profiles} if profiles else {}),
         "targets": {t.project: configured[t.project].model_dump() for t in plan.tasks},
-        "agents": {a: mapping[a] for a in (plan.planner, plan.implementer, plan.reviewer)},
+        "agents": {a: mapping[a] for route in [plan.defaults(), *routes.values()]
+                   for a in route.values()},
     }
 
 
@@ -46,17 +50,21 @@ def verify(plan):
     keys = [name.upper().replace("-", "_") for name in allowed]
     if len(set(keys)) != len(keys):
         raise Blocked("project credential aliases collide")
-    roles = agents()
-    names = (plan.planner, plan.implementer, plan.reviewer)
+    mapping = agents()
     grants = json.loads(os.getenv("FACTORY_ROLES", "{}"))
-    for role, name in zip(("planner", "implementer", "reviewer"), names):
-        if name not in grants.get(role, []):
-            raise Blocked("role outside configured policy")
+    reviewers, authors = set(), set()
+    for route in [plan.defaults(), *plan.task_roles().values()]:
+        for role, alias in route.items():
+            allowed_aliases = grants.get(role) if isinstance(grants, dict) else None
+            if not isinstance(allowed_aliases, list) or alias not in allowed_aliases:
+                raise Blocked("role outside configured policy")
+            identity = mapping.get(alias)
+            if not isinstance(identity, str) or not identity.strip():
+                raise Blocked("agent unavailable or reviewer is not independent")
+            (reviewers if role == "reviewer" else authors).add(identity)
     if any(t.project not in allowed for t in plan.tasks):
         raise Blocked("project is not allowed")
-    if any(not roles.get(n) for n in names) or roles[plan.reviewer] in {
-        roles[plan.planner], roles[plan.implementer]
-    }:
+    if reviewers & authors:
         raise Blocked("agent unavailable or reviewer is not independent")
 
 
@@ -263,6 +271,7 @@ def writer_stopped(db, pid, name, work_id, ev):
 def transition(db, row, plan, task, current, by_id):
     pid = row["id"]
     name = task.id
+    roles = row["policy"]["task_roles"][name] if "task_roles" in row["policy"] else plan.defaults()
     ev = current["evidence"]
     phase = current["phase"]
     real = plan.runtime == "kora"
@@ -294,7 +303,7 @@ def transition(db, row, plan, task, current, by_id):
     if parents and real and phase != "implementing":
         verify_parents(forge, parents)
     if phase == "pending":
-        wid = dispatch(db, row, plan, task, plan.planner, "Plan only. Do not write. " + context)
+        wid = dispatch(db, row, plan, task, roles["planner"], "Plan only. Do not write. " + context)
         update(db, pid, task, "planning", {"branch": branch, "project": identity,
                                           "prerequisites": deps}, wid)
         return True
@@ -324,7 +333,7 @@ def transition(db, row, plan, task, current, by_id):
                   "Run the project checks. Leave draft publication and merging to maintainers. "
                   + "\nPlan: " + ev["plan"] + "\nFindings: " + ev.get("findings", ""))
         ev.pop("stop_requested", None)
-        wid = dispatch(db, row, plan, task, plan.implementer, prompt)
+        wid = dispatch(db, row, plan, task, roles["implementer"], prompt)
         update(db, pid, task, "implementing", ev, wid)
         return True
     if phase == "implementing":
@@ -349,7 +358,7 @@ def transition(db, row, plan, task, current, by_id):
         if ev["checks"] == "passed":
             prompt = (f"Read-only review of {ev['base']}..{ev['head']}. Reply exactly APPROVE "
                       "or return actionable findings. " + context)
-            wid = dispatch(db, row, plan, task, plan.reviewer, prompt)
+            wid = dispatch(db, row, plan, task, roles["reviewer"], prompt)
             update(db, pid, task, "reviewing", ev, wid)
             return True
         answer = "Fix failing CI on " + ev["head"]
@@ -358,7 +367,7 @@ def transition(db, row, plan, task, current, by_id):
                      or forge.checks(branch, ev["head"]) != "passed"):
             raise Blocked("base, head or checks changed during review")
         if not real or answer.strip() == "APPROVE":
-            ev["review"] = {"agent": plan.reviewer, "head": ev["head"], "base": ev["base"]}
+            ev["review"] = {"agent": roles["reviewer"], "head": ev["head"], "base": ev["base"]}
             db.execute("DELETE FROM writers WHERE generation=%s AND plan_id=%s",
                        (ev["generation"], pid))
             update(db, pid, task, "done", ev)

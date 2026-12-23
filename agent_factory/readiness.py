@@ -16,15 +16,20 @@ def admit(db, job, owner, client, plan):
     """Called with the work and plan locked. A waiting job keeps its original turn."""
     wid, pid = job["id"], job["owner_plan"]
     binding = owner["policy"].get("capacity", {}).get(job["agent"])
-    if binding:
+    routes = owner["policy"].get("task_roles")
+    if binding or routes:
         task = db.execute("SELECT name,phase FROM tasks WHERE plan_id=%s AND work_id=%s",
                           (pid, wid)).fetchone()
         if not task:
+            raise Blocked("role task changed")
+        role = {"planning": "planner", "implementing": "implementer",
+                "reviewing": "reviewer"}.get(task["phase"])
+        if routes and routes.get(task["name"], {}).get(role) != job["agent"]:
+            raise Blocked("task role changed")
+        if role is None:
             raise Blocked("capacity task changed")
-        if task["phase"] == "planning":
+        if role == "planner":
             binding = None  # The same alias may be granted two roles.
-        elif task["phase"] not in {"implementing", "reviewing"}:
-            raise Blocked("capacity task changed")
     if binding:
         lease = db.execute("SELECT * FROM capacity_leases WHERE work_id=%s FOR UPDATE",
                            (wid,)).fetchone()

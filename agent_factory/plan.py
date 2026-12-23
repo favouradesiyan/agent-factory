@@ -13,11 +13,15 @@ class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+Role = Literal["planner", "implementer", "reviewer"]
+
+
 class Task(Strict):
     id: Name
     project: Name
     request: Prompt
     needs: list[Name] = Field(default_factory=list, max_length=50)
+    roles: dict[Role, Name] | None = Field(default=None, min_length=1)
 
 
 def order(tasks: list[Task]) -> list[str]:
@@ -54,9 +58,21 @@ class Plan(Strict):
     max_cost_cents: int | None = Field(default=None, ge=1, le=100_000_000)
     runtime: Literal["simulated", "kora"] = "simulated"
 
+    def defaults(self) -> dict[Role, str]:
+        return {"planner": self.planner, "implementer": self.implementer, "reviewer": self.reviewer}
+
+    def task_roles(self) -> dict[str, dict[Role, str]]:
+        """Only routed plans need an extra snapshot. Keep legacy approvals unchanged."""
+        if not any(t.roles for t in self.tasks):
+            return {}
+        defaults = self.defaults()
+        return {t.id: defaults | (t.roles or {}) for t in self.tasks}
+
     @model_validator(mode="after")
     def validate_plan(self):
         order(self.tasks)
-        if self.reviewer in (self.implementer, self.planner):
+        routes = [self.defaults(), *self.task_roles().values()]
+        reviewers = {r["reviewer"] for r in routes}
+        if any(r["planner"] in reviewers or r["implementer"] in reviewers for r in routes):
             raise ValueError("reviewer must be independent")
         return self
