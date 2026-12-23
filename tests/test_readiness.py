@@ -57,7 +57,7 @@ def waiting(client, monkeypatch):
     def runtime(req):
         if req.method == "GET":
             return httpx.Response(200, json={"id": req.url.path.split("/")[-1],
-                                            "budget": {"per_run_limit_usd": 1}})
+                                            "budget": {"per_run_limit_usd": state.get("cost", 1)}})
         state["starts"].append(json.loads(req.content)["agent_type_id"])
         if state.get("lost"):
             raise httpx.ReadTimeout("unknown")
@@ -72,7 +72,8 @@ def waiting(client, monkeypatch):
         if state.get("unavailable"):
             raise httpx.ReadTimeout("connection lost")
         return httpx.Response(state.get("status", 200), json={
-            "state": state["phase"], "profile": "shared", "revision": state.get("rev", "r1"),
+            "state": state["phase"], "profile": state.get("profile", "shared"),
+            "revision": state.get("rev", "r1"),
             "expires_at": (datetime.now(timezone.utc) + timedelta(
                 seconds=state.get("ttl", 180))).isoformat(),
         })
@@ -144,7 +145,7 @@ def test_warm_restart_renew_and_review(waiting, client, monkeypatch):
     assert report["reserved_cost_cents"] == 200
 
 
-@pytest.mark.parametrize("change", ["expiry", "denied", "moved", "revision", "timeout", "failed"])
+@pytest.mark.parametrize("change", ["expiry", "denied", "moved", "revision", "profile", "timeout", "failed"])
 def test_fail_closed(waiting, change, client):
     s = waiting
     s["phase"] = "ready"
@@ -156,6 +157,8 @@ def test_fail_closed(waiting, change, client):
         s["base"] = "f" * 40
     elif change == "revision":
         s["rev"] = "other"
+    elif change == "profile":
+        s["profile"] = "other"
     elif change == "timeout":
         with connect() as db:
             db.execute("UPDATE capacity_leases SET deadline=now()")
@@ -297,3 +300,70 @@ def test_worker_crash_reclaims_same_id_and_fences_old_response(waiting):
         assert db.execute("SELECT state FROM capacity_leases").fetchone()["state"] == "warming"
     retry(s)
     assert not s["starts"]
+
+
+def test_repair_uses_new_lease_and_rechecks_head(waiting, client, monkeypatch):
+    s = waiting
+    s.update(phase="ready", checks="failed")
+    poll(s)
+    retry(s)
+    with connect() as db:
+        db.execute("UPDATE turns SET reply='built' WHERE reply IS NULL")
+    monkeypatch.setattr(flow, "writer_stopped", lambda *args: True)
+    tick()
+    poll(s)
+    tick()  # Failed checks consume the repair, before the next warm-up.
+    tick()
+    retry(s)
+    s["phase"] = "warming"
+    poll(s)
+    assert s["requests"][-1][1] != s["requests"][0][1]
+    old_head = readiness.Forge.head
+    monkeypatch.setattr(readiness.Forge, "head", lambda self, branch:
+                        old_head(self, branch) if branch == "main" else "f" * 40)
+    s["phase"] = "ready"
+    poll(s)
+    retry(s)
+    tick()
+    report = client.get(s["path"]).json()
+    assert report["phase"] == "blocked" and report["tasks"][0]["repairs"] == 1
+    assert s["starts"] == ["b"] and report["runs"] == 3
+
+
+@pytest.mark.parametrize("change", ["budget", "agent", "profile", "stale"])
+def test_dispatch_rechecks_after_ready(waiting, monkeypatch, change):
+    s = waiting
+    s["phase"] = "ready"
+    poll(s)
+    if change == "budget":
+        s["cost"] = 2
+    elif change == "agent":
+        monkeypatch.setenv("KORA_AGENTS", '{"planner":"p","builder":"b2","reviewer":"r"}')
+    elif change == "profile":
+        monkeypatch.setenv("CAPACITY_PROFILES", "{}")
+    else:
+        with connect() as db:
+            db.execute("UPDATE capacity_leases SET checked_at=now()-interval '30 seconds'")
+    retry(s)
+    assert not s["starts"]
+    if change == "stale":
+        poll(s)
+        retry(s)
+        assert s["starts"] == ["b"]
+
+
+def test_paused_active_writer_retains_capacity_until_cancel(waiting, client):
+    s = waiting
+    s["phase"] = "ready"
+    poll(s)
+    retry(s)
+    for action, revision in [("pause", 2), ("cancel", 3)]:
+        assert client.post(s["path"] + "/decisions",
+                           json={"action": action, "revision": revision}).is_success
+        poll(s)
+    assert [method for method, _ in s["requests"]] == ["PUT", "PUT"]
+    report = client.get(s["path"]).json()
+    assert report["history"][-1]["action"] == "capacity_unconfirmed"
+    assert not report["capacity"]
+    with connect() as db:
+        assert db.execute("SELECT count(*) AS n FROM writers").fetchone()["n"] == 1
