@@ -123,7 +123,8 @@ def finish(db, row, method, evidence, error):
     current = db.execute("""
         SELECT l.state,p.phase,p.revision,clock_timestamp() AS observed
         FROM capacity_leases l JOIN work w ON w.id=l.work_id JOIN plans p ON p.id=w.owner_plan
-        WHERE l.work_id=%s AND l.ticket=%s FOR UPDATE OF l
+        WHERE l.work_id=%s AND l.ticket=%s AND l.claimed_until>clock_timestamp()
+        FOR UPDATE OF l
     """, (wid, row["ticket"])).fetchone()
     if not current:
         return
@@ -167,8 +168,14 @@ def finish(db, row, method, evidence, error):
             flow.record(db, pid, "capacity_blocked", row["name"], reason=reason)
         return
 
+    # Source checks and lock acquisition may outlast the freshness window.
+    # Use the database time at claim, before the request, as a conservative bound.
+    checked = row["observed"]
     state = "active" if active else evidence.state
-    renew = now + timedelta(seconds=45) if method == "PUT" else row["renew_at"]
+    if state == "ready" and checked <= now - timedelta(seconds=15):
+        schedule("warming")
+        return
+    renew = checked + timedelta(seconds=45) if method == "PUT" else row["renew_at"]
     renew = min(renew, evidence.expires_at - timedelta(seconds=15))
     delay = 45 if active else min(evidence.retry_after_seconds, 10)
     due = min(renew, now + timedelta(seconds=delay))
@@ -177,7 +184,7 @@ def finish(db, row, method, evidence, error):
     db.execute("""
         UPDATE capacity_leases SET state=%s,expires_at=%s,checked_at=%s,
           renew_at=%s,due=%s,failures=0,ticket=NULL,claimed_until=NULL WHERE work_id=%s
-    """, (state, evidence.expires_at, now, renew, due, wid))
+    """, (state, evidence.expires_at, checked, renew, due, wid))
     if state != row["state"]:
         flow.record(db, pid, "capacity_" + state, row["name"])
 

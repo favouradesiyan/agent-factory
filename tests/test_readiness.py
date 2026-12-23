@@ -367,3 +367,31 @@ def test_paused_active_writer_retains_capacity_until_cancel(waiting, client):
     assert not report["capacity"]
     with connect() as db:
         assert db.execute("SELECT count(*) AS n FROM writers").fetchone()["n"] == 1
+
+
+def test_slow_verification_does_not_refresh_old_evidence(waiting):
+    s = waiting
+    s["phase"] = "ready"
+    with connect() as db:
+        row = readiness.claim(db)
+    row["observed"] -= timedelta(seconds=20)
+    evidence = readiness.capacity.request(
+        "PUT", row["lease_id"], row["policy"]["capacity"]["builder"], s["transport"])
+    with connect() as db:
+        readiness.finish(db, row, "PUT", evidence, None)
+    retry(s)
+    assert not s["starts"]
+    poll(s)
+    retry(s)
+    assert s["starts"] == ["b"]
+
+
+def test_expired_claim_cannot_commit_even_before_reclaim(waiting):
+    with connect() as db:
+        row = readiness.claim(db)
+    with connect() as db:
+        db.execute("UPDATE capacity_leases SET claimed_until=now()-interval '1 second'")
+        readiness.finish(db, row, "PUT", None, "capacity failed")
+        assert db.execute("SELECT state FROM capacity_leases").fetchone()["state"] == "requested"
+    assert readiness.reconcile(waiting["transport"])
+    assert not waiting["starts"]
