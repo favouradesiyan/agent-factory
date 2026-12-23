@@ -7,6 +7,7 @@ from uuid import uuid4
 import httpx
 from psycopg.types.json import Jsonb
 
+from . import capacity
 from .db import connect
 from .forge import Blocked, Forge, Project
 from .kora import agents
@@ -24,7 +25,9 @@ def policy(plan):
         return {}
     configured = projects()
     mapping = agents()
+    profiles = capacity.selected(plan)
     return {
+        **({"capacity": profiles} if profiles else {}),
         "targets": {t.project: configured[t.project].model_dump() for t in plan.tasks},
         "agents": {a: mapping[a] for a in (plan.planner, plan.implementer, plan.reviewer)},
     }

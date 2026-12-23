@@ -62,13 +62,16 @@ def notify(db, thread, key, text):
     """, (uuid4(), thread, key, text[:3500]))
 
 
-def summary(pid, spec):
+def summary(pid, spec, policy=None):
     head = f"Plan {pid} · {spec.runtime} · revision 1\n"
     detail = "\n".join(f"{t.id} in {t.project}, after {', '.join(t.needs) or 'none'}: {t.request}"
                        for t in spec.tasks)
     roles = (f"\nAgents: {spec.planner}, {spec.implementer}, {spec.reviewer}. "
              f"Limits: {spec.max_runs} runs, {spec.max_repairs} repairs per task, "
              f"{spec.timeout_minutes} minutes, {spec.parallelism} parallel tasks.")
+    for alias, binding in (policy or {}).get("capacity", {}).items():
+        roles += (f"\n{alias} needs {binding['profile']} at {binding['revision']} "
+                  f"(wait up to {binding['max_wait_seconds']}s).")
     if spec.max_cost_cents is not None:
         roles += f" Plan budget USD {spec.max_cost_cents / 100:.2f}."
     if len(head + detail + roles) > 3300:
@@ -101,7 +104,7 @@ def propose(db):
         return
     db.execute("UPDATE slack_threads SET work_id=NULL,plan_id=%s,brief_projects=NULL WHERE id=%s",
                (pid, tid))
-    notify(db, tid, "plan", summary(pid, spec))
+    notify(db, tid, "plan", summary(pid, spec, flow.policy(spec)))
 
 
 def ingest(data):
@@ -179,7 +182,7 @@ def ingest(data):
             db.execute("INSERT INTO slack_threads(id,team,channel,root,owner_id,work_id,plan_id,brief_projects) "
                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", (tid, *key, user, wid, pid, scope))
             if pid:
-                notify(db, tid, "plan", summary(pid, spec))
+                notify(db, tid, "plan", summary(pid, spec, flow.policy(spec)))
                 return
         else:
             tid, wid, pid = thread["id"], thread["work_id"], thread["plan_id"]
@@ -189,7 +192,8 @@ def ingest(data):
                     try:
                         if command[1] == "approve":
                             report = flow.inspect(db, pid)
-                            if "too long for Slack" in summary(pid, Plan.model_validate(report["spec"])):
+                            if "too long for Slack" in summary(
+                                    pid, Plan.model_validate(report["spec"]), report["policy"]):
                                 raise flow.Blocked("API review required")
                         flow.decide(db, pid, int(command[2]), command[1], f"{team}/{user}")
                     except flow.Blocked:
