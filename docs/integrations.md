@@ -74,6 +74,12 @@ Read the returned `status_url`. Review the tasks and role choices before posting
 
 Selecting `kora` permits repository writes after approval. A task creates its own branch. Each dependent receives the reviewed prerequisite branches, commits and draft links. Within one repository it starts from the last prerequisite in dependency order and targets that branch with a stacked draft. For parallel prerequisites, include all their reviewed commits in the new branch. The worker verifies ancestry using GitHub compare or GitLab merge base and blocks a moved or missing prerequisite. Keep prerequisite branches available until review finishes. Across repositories the agent receives the reference data while starting from its own configured base. Coordinate deployment order separately. All merges remain manual. Each recorded review applies only to its observed base and head. Recheck both and CI before merging, including after the factory has finished.
 
+### Optional runtime readiness
+
+An operator can [bind a capacity profile](capacity.md) to implementer or reviewer aliases.
+The approval shows the profile, revision and maximum wait. Without a binding the worker
+uses the existing dispatch path. A new profile requires a new approved plan.
+
 ### Optional Kora plan budget
 
 For an approved project, include `"max_cost_cents": 500` in the JSON plan via the API or Slack's `plan` command. This allows up to USD 5.00 in reservations for plan runs. The approval summary includes the cap. Omit it to preserve existing behavior. This setting covers planner, implementer and reviewer runs, including repairs. A simulated plan spends nothing. Standalone chats and planning a brief before approval are outside the project budget.

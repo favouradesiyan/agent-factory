@@ -7,6 +7,7 @@ from uuid import uuid4
 import httpx
 from psycopg.types.json import Jsonb
 
+from . import capacity
 from .db import connect
 from .forge import Blocked, Forge, Project
 from .kora import agents
@@ -24,7 +25,9 @@ def policy(plan):
         return {}
     configured = projects()
     mapping = agents()
+    profiles = capacity.selected(plan)
     return {
+        **({"capacity": profiles} if profiles else {}),
         "targets": {t.project: configured[t.project].model_dump() for t in plan.tasks},
         "agents": {a: mapping[a] for a in (plan.planner, plan.implementer, plan.reviewer)},
     }
@@ -90,6 +93,11 @@ def inspect(db, pid):
         "SELECT name,phase,work_id,repairs,evidence FROM tasks WHERE plan_id=%s ORDER BY name",
         (pid,),
     ).fetchall()
+    if plan["policy"].get("capacity"):
+        plan["capacity"] = db.execute("""
+            SELECT w.agent,l.state,l.deadline,l.expires_at FROM capacity_leases l
+            JOIN work w ON w.id=l.work_id WHERE w.owner_plan=%s ORDER BY w.id
+        """, (pid,)).fetchall()
     plan["history"] = db.execute(
         "SELECT seq,task,action,details,recorded_at FROM history WHERE plan_id=%s ORDER BY seq",
         (pid,),
@@ -102,13 +110,21 @@ def inspect(db, pid):
 
 
 def reserve_cost(db, pid, wid, agent, client, ceiling):
-    """Called under the plan row lock, in the same transaction as the attempt."""
+    """Reserve once per work item, even if a wait spans multiple workers."""
     if ceiling is None:
         return
     try:
         cents = client.run_limit_cents(agent)
     except (httpx.HTTPError, KeyError, TypeError, ValueError, ArithmeticError):
         raise Blocked("Kora per-run budget unavailable") from None
+    previous = db.execute("""
+        SELECT details FROM history WHERE plan_id=%s AND action='cost_reserved'
+        AND details->>'work_id'=%s
+    """, (pid, str(wid))).fetchone()
+    if previous:
+        if previous["details"]["cents"] != cents:
+            raise Blocked("per-run cost changed during wait")
+        return
     spent = db.execute("""
         SELECT coalesce(sum((details->>'cents')::bigint),0) AS amount
         FROM history WHERE plan_id=%s AND action='cost_reserved'

@@ -148,11 +148,12 @@ def advance(client):
         if job["owner_plan"]:
             # A different worker may have scheduled this turn before a grant changed.
             # Serialize the dispatch reservation with owner decisions on the same plan.
-            from .flow import Blocked, check_policy, reserve_cost
+            from .flow import Blocked, check_policy
+            from .readiness import admit
             from .plan import Plan
 
             owner = db.execute("""
-                SELECT spec,policy FROM plans WHERE id=%s AND phase='running'
+                SELECT spec,policy,revision,deadline FROM plans WHERE id=%s AND phase='running'
                 AND deadline > clock_timestamp() FOR UPDATE SKIP LOCKED
             """, (job["owner_plan"],)).fetchone()
             if not owner:
@@ -164,7 +165,8 @@ def advance(client):
                 db.execute("UPDATE work SET hold='plan authorization changed' WHERE id=%s", (wid,))
                 return True
             try:
-                reserve_cost(db, job["owner_plan"], wid, agent, client, plan.max_cost_cents)
+                if not admit(db, job, owner, client, plan):
+                    return True
             except Blocked as exc:
                 db.execute("UPDATE work SET hold=%s WHERE id=%s", (str(exc), wid))
                 return True

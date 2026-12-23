@@ -62,13 +62,16 @@ def notify(db, thread, key, text):
     """, (uuid4(), thread, key, text[:3500]))
 
 
-def summary(pid, spec):
+def summary(pid, spec, policy=None):
     head = f"Plan {pid} · {spec.runtime} · revision 1\n"
     detail = "\n".join(f"{t.id} in {t.project}, after {', '.join(t.needs) or 'none'}: {t.request}"
                        for t in spec.tasks)
     roles = (f"\nAgents: {spec.planner}, {spec.implementer}, {spec.reviewer}. "
              f"Limits: {spec.max_runs} runs, {spec.max_repairs} repairs per task, "
              f"{spec.timeout_minutes} minutes, {spec.parallelism} parallel tasks.")
+    for alias, binding in (policy or {}).get("capacity", {}).items():
+        roles += (f"\n{alias} needs {binding['profile']} at {binding['revision']} "
+                  f"(wait up to {binding['max_wait_seconds']}s).")
     if spec.max_cost_cents is not None:
         roles += f" Plan budget USD {spec.max_cost_cents / 100:.2f}."
     if len(head + detail + roles) > 3300:
@@ -101,7 +104,7 @@ def propose(db):
         return
     db.execute("UPDATE slack_threads SET work_id=NULL,plan_id=%s,brief_projects=NULL WHERE id=%s",
                (pid, tid))
-    notify(db, tid, "plan", summary(pid, spec))
+    notify(db, tid, "plan", summary(pid, spec, flow.policy(spec)))
 
 
 def ingest(data):
@@ -179,7 +182,7 @@ def ingest(data):
             db.execute("INSERT INTO slack_threads(id,team,channel,root,owner_id,work_id,plan_id,brief_projects) "
                        "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)", (tid, *key, user, wid, pid, scope))
             if pid:
-                notify(db, tid, "plan", summary(pid, spec))
+                notify(db, tid, "plan", summary(pid, spec, flow.policy(spec)))
                 return
         else:
             tid, wid, pid = thread["id"], thread["work_id"], thread["plan_id"]
@@ -189,14 +192,18 @@ def ingest(data):
                     try:
                         if command[1] == "approve":
                             report = flow.inspect(db, pid)
-                            if "too long for Slack" in summary(pid, Plan.model_validate(report["spec"])):
+                            if "too long for Slack" in summary(
+                                    pid, Plan.model_validate(report["spec"]), report["policy"]):
                                 raise flow.Blocked("API review required")
                         flow.decide(db, pid, int(command[2]), command[1], f"{team}/{user}")
                     except flow.Blocked:
                         notify(db, tid, eid, "Decision rejected. Reply status for the current revision.")
                         return
                 report = flow.inspect(db, pid)
-                notify(db, tid, eid, f"Plan {pid} is {report['phase']}, revision {report['revision']}.")
+                status = f"Plan {pid} is {report['phase']}, revision {report['revision']}."
+                for lease in report.get("capacity", []):
+                    status += f" {lease['agent']} capacity {lease['state']}."
+                notify(db, tid, eid, status)
                 return
             if thread["brief_projects"] is not None:
                 notify(db, tid, eid, "Await the proposal or start a new thread.")
@@ -238,14 +245,16 @@ def collect(db):
         SELECT s.id, h.seq, h.action, h.task, t.evidence, h.details
         FROM slack_threads s JOIN history h ON h.plan_id=s.plan_id
         LEFT JOIN tasks t ON t.plan_id=h.plan_id AND t.name=h.task
-        WHERE h.action IN ('done','blocked','complete','implementing','repair')
+        WHERE h.action IN ('done','blocked','complete','implementing','repair',
+                           'capacity_waiting','capacity_ready','capacity_unconfirmed','capacity_released')
         AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.thread=s.id AND o.logical_key='event/'||h.seq)
         ORDER BY h.seq LIMIT 50
     """):
         draft = (row["evidence"] or {}).get("draft", "")
         note = row["details"].get("reason", "")
+        action = row["action"].replace("_", " ")
         notify(db, row["id"], f"event/{row['seq']}",
-               f"{row['task'] or 'Plan'} {row['action']} {draft} {note}".strip())
+               f"{row['task'] or 'Plan'} {action} {draft} {note}".strip())
 
 
 def deliver(transport=None):
