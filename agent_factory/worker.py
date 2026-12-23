@@ -51,6 +51,7 @@ if __name__ == "__main__":
         changed |= process_one()
         if client:
             changed |= advance(client)
+            changed |= readiness.reconcile()
         if os.getenv("SLACK_BOT_TOKEN"):
             changed |= deliver()
         if not changed:

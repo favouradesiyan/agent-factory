@@ -242,14 +242,16 @@ def collect(db):
         SELECT s.id, h.seq, h.action, h.task, t.evidence, h.details
         FROM slack_threads s JOIN history h ON h.plan_id=s.plan_id
         LEFT JOIN tasks t ON t.plan_id=h.plan_id AND t.name=h.task
-        WHERE h.action IN ('done','blocked','complete','implementing','repair')
+        WHERE h.action IN ('done','blocked','complete','implementing','repair',
+                           'capacity_waiting','capacity_ready','capacity_unconfirmed','capacity_released')
         AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.thread=s.id AND o.logical_key='event/'||h.seq)
         ORDER BY h.seq LIMIT 50
     """):
         draft = (row["evidence"] or {}).get("draft", "")
         note = row["details"].get("reason", "")
+        action = row["action"].replace("_", " ")
         notify(db, row["id"], f"event/{row['seq']}",
-               f"{row['task'] or 'Plan'} {row['action']} {draft} {note}".strip())
+               f"{row['task'] or 'Plan'} {action} {draft} {note}".strip())
 
 
 def deliver(transport=None):

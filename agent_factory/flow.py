@@ -105,13 +105,21 @@ def inspect(db, pid):
 
 
 def reserve_cost(db, pid, wid, agent, client, ceiling):
-    """Called under the plan row lock, in the same transaction as the attempt."""
+    """Reserve once per work item, even if a wait spans multiple workers."""
     if ceiling is None:
         return
     try:
         cents = client.run_limit_cents(agent)
     except (httpx.HTTPError, KeyError, TypeError, ValueError, ArithmeticError):
         raise Blocked("Kora per-run budget unavailable") from None
+    previous = db.execute("""
+        SELECT details FROM history WHERE plan_id=%s AND action='cost_reserved'
+        AND details->>'work_id'=%s
+    """, (pid, str(wid))).fetchone()
+    if previous:
+        if previous["details"]["cents"] != cents:
+            raise Blocked("per-run cost changed during wait")
+        return
     spent = db.execute("""
         SELECT coalesce(sum((details->>'cents')::bigint),0) AS amount
         FROM history WHERE plan_id=%s AND action='cost_reserved'
