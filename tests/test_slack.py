@@ -87,11 +87,13 @@ def test_planner_proposal_cannot_expand_scope(client, monkeypatch):
         key: {"provider": "github", "id": idx, "path": "demo/" + key, "checks": ["unit"]}
         for idx, key in enumerate(["api", "admin"], 1)
     }))
-    for idx, target in enumerate(["api", "admin"], 1):
+    for idx, target in enumerate(["api", "admin", "api"], 1):
         post(client, f"event-{idx}", dict(channel="C", user="U", type="app_mention",
                                          text="brief api Improve readiness", ts=f"{idx}.1"))
         with connect() as db:
             payload = {"tasks": [{"id": "one", "project": target, "request": "Add tests"}]}
+            if idx == 3:
+                payload["tasks"][0]["roles"] = {"implementer": "builder"}
             db.execute("UPDATE turns SET reply=%s WHERE reply IS NULL", (json.dumps(payload),))
             slack.collect(db)
     with connect() as db:
@@ -99,7 +101,7 @@ def test_planner_proposal_cannot_expand_scope(client, monkeypatch):
         assert len(rows) == 1 and rows[0]["phase"] == "awaiting_approval"
         assert rows[0]["spec"]["tasks"][0]["project"] == "api"
         assert db.execute("SELECT count(*) AS n FROM writers").fetchone()["n"] == 0
-        assert db.execute("SELECT body FROM outbox WHERE logical_key='invalid'").fetchone()
+        assert len(db.execute("SELECT body FROM outbox WHERE logical_key='invalid'").fetchall()) == 2
 
 
 def test_retry_preserves_thread_order_and_other_threads_progress(client, monkeypatch):
@@ -213,3 +215,20 @@ def test_slack_followup_while_kora_starts(client, monkeypatch):
         assert slack.deliver(httpx.MockTransport(serve))
     assert not slack.deliver(httpx.MockTransport(serve))
     assert messages == ["Request queued.", "Request queued.", "answer 1", "answer 2"]
+
+
+def test_owner_sees_task_roles_before_approval(client, monkeypatch):
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", "fixture")
+    monkeypatch.setenv("SLACK_ALLOW", "T/D/U")
+    spec = {"tasks": [{"id": "api", "project": "repo", "request": "test",
+                       "roles": {"implementer": "specialist", "reviewer": "auditor"}}]}
+    event = dict(channel="D", user="U", type="message", text="plan " + json.dumps(spec),
+                 ts="2.01", channel_type="im")
+    assert post(client, "1", event).is_success
+    with connect() as db:
+        summary = db.execute("SELECT body FROM outbox WHERE logical_key='plan'").fetchone()["body"]
+        assert "api · planner planner, implementer specialist, reviewer auditor" in summary
+        assert db.execute("SELECT phase FROM plans").fetchone()["phase"] == "awaiting_approval"
+    assert post(client, "2", dict(event, text="approve 1", ts="2.02", thread_ts="2.01")).is_success
+    with connect() as db:
+        assert db.execute("SELECT phase FROM plans").fetchone()["phase"] == "running"

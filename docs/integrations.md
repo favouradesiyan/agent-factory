@@ -74,6 +74,37 @@ Read the returned `status_url`. Review the tasks and role choices before posting
 
 Selecting `kora` permits repository writes after approval. A task creates its own branch. Each dependent receives the reviewed prerequisite branches, commits and draft links. Within one repository it starts from the last prerequisite in dependency order and targets that branch with a stacked draft. For parallel prerequisites, include all their reviewed commits in the new branch. The worker verifies ancestry using GitHub compare or GitLab merge base and blocks a moved or missing prerequisite. Keep prerequisite branches available until review finishes. Across repositories the agent receives the reference data while starting from its own configured base. Coordinate deployment order separately. All merges remain manual. Each recorded review applies only to its observed base and head. Recheck both and CI before merging, including after the factory has finished.
 
+### Choose roles per task
+
+The optional `roles` object on a task accepts any combination of `planner`, `implementer` and `reviewer` aliases. Omitted roles inherit the plan defaults. Omit the entire object to inherit all three. An empty object is invalid. This works through the plan API and Slack's explicit `plan` command. A model responding to `brief` can only propose tasks and dependencies. A proposal that tries to select its own executors is rejected.
+
+For example, add `specialist` and `auditor` to `KORA_AGENTS` using distinct versioned agent type IDs. In `FACTORY_ROLES`, add `specialist` to the implementer list and `auditor` to the reviewer list. Keep the default grants. Submit this plan after reviewing the targets and credentials.
+
+```json
+{
+  "runtime": "kora",
+  "max_cost_cents": 1200,
+  "tasks": [
+    {"id": "endpoint", "project": "web", "request": "Expose a readiness check"},
+    {
+      "id": "probe",
+      "project": "ops",
+      "request": "Configure readiness probes",
+      "needs": ["endpoint"],
+      "roles": {"implementer": "specialist", "reviewer": "auditor"}
+    }
+  ]
+}
+```
+
+The first task uses the plan defaults. The second keeps the same planner, sends implementation and any repairs to `specialist`, and records the review by `auditor`. The USD 12 plan cap covers all tasks and repairs together. Kora supplies the per-run limits at dispatch. Infrastructure costs require a separate operator limit.
+
+- Review `policy.task_roles` for the effective assignments, `policy.agents` for the pinned IDs, and `policy.capacity` for any required profiles. Slack shows the assignments, wait limits and shared budget or absence of a cap. Oversized plans require API approval.
+- Every alias, including the defaults, must be granted its role. Reviewers must use different aliases and Kora IDs from all planners and implementers across this plan. A reviewer can review several tasks. Keep the corresponding Kora permissions read-only.
+- Changes to selected agent IDs, role grants or capacity bindings can block approval, resume or dispatch. Reconcile writers before resubmitting a corrected plan under a fresh request key. No automatic provider substitution occurs.
+
+No migration is needed for task roles. Plans without overrides retain the existing policy shape. Upgrade all workers and the API before submitting overrides. Drain or cancel routed plans and reconcile active writers before rolling back to versions that cannot parse task roles.
+
 ### Optional runtime readiness
 
 An operator can [bind a capacity profile](capacity.md) to implementer or reviewer aliases.
