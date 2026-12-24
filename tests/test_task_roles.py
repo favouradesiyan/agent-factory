@@ -123,6 +123,7 @@ def test_two_tasks_repair_and_review_use_approved_identities(client, configured,
                 max_cost_cents=800)
     path = submit(client, spec)
     heads = {"main": "base"}
+    published = {}
     starts = []
 
     class Repo:
@@ -133,10 +134,11 @@ def test_two_tasks_repair_and_review_use_approved_identities(client, configured,
             return heads[branch]
 
         def contains(self, head, ancestor):
-            return ancestor == "schema-1"
+            return ancestor in {"schema-1", "api-1"}
 
-        def draft(self, branch, title, head):
-            return "https://test.invalid/draft"
+        def draft(self, branch, base, head):
+            assert heads[branch] == head
+            return published[branch]
 
         def checks(self, branch, head):
             return "passed"
@@ -164,7 +166,10 @@ def test_two_tasks_repair_and_review_use_approved_identities(client, configured,
             with connect() as db:
                 task = db.execute("SELECT * FROM tasks WHERE work_id IS NOT NULL").fetchone()
                 if task["phase"] == "implementing":
-                    heads[task["evidence"]["branch"]] = f"{task['name']}-{task['repairs'] + 1}"
+                    branch = task["evidence"]["branch"]
+                    published.setdefault(branch, {"number": len(published) + 1,
+                                                  "url": "https://test.invalid/" + branch})
+                    heads[branch] = f"{task['name']}-{task['repairs'] + 1}"
                 reply = "fix this" if starts[-1] == "r2" and not task["repairs"] else "APPROVE"
                 db.execute("UPDATE turns SET reply=%s WHERE work_id=%s", (reply, task["work_id"]))
     report = client.get(path).json()

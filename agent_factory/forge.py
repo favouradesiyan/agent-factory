@@ -23,6 +23,10 @@ class Blocked(Exception):
     """A safe explanation for the owner. Never include raw provider output."""
 
 
+class MissingDraft(Blocked):
+    """The host returned no open draft for this source and target."""
+
+
 def segment(value):
     return quote(value, safe="")
 
@@ -71,49 +75,49 @@ class Forge:
         base = self.get("/repository/merge_base", **{"refs[]": [ancestor, head]})
         return base["id"] == ancestor
 
-    def draft(self, branch, title, expected):
+    def draft(self, branch, base_sha, expected):
+        """Discover a Builder-owned draft. Never use a link supplied by a run."""
+        base = self.project.base
         if not branch.startswith("factory/") or self.head(branch) != expected:
             raise Blocked("unexpected source branch or head")
-        base = self.project.base
+        if self.head(base) != base_sha:
+            raise Blocked("draft target moved")
         if self.github:
-            endpoint = "/pulls"
-            params = {"head": self.project.path.split("/")[0] + ":" + branch,
-                      "base": base, "state": "open"}
-            body = {"title": title, "head": branch, "base": base, "draft": True}
+            items = self.get("/pulls", head=self.project.path.split("/")[0] + ":" + branch,
+                             base=base, state="open")
         else:
-            endpoint = "/merge_requests"
-            params = {"source_branch": branch, "target_branch": base, "state": "opened"}
-            body = {"title": "Draft: " + title, "source_branch": branch, "target_branch": base}
-        existing = self.get(endpoint, **params)
-        if not existing:
-            try:
-                response = self.http.post(self.root + endpoint, json=body)
-                response.raise_for_status()
-                existing = [response.json()]
-            except (httpx.TransportError, httpx.HTTPStatusError, ValueError) as error:
-                if isinstance(error, httpx.HTTPStatusError) and error.response.status_code < 500:
-                    raise
-                # The server may have committed the draft before losing its response.
-                # Reconcile with a read only. Never replay the POST on uncertainty.
-                existing = self.get(endpoint, **params)
-        if len(existing) != 1:
-            raise Blocked("draft publication needs reconciliation")
-        item = existing[0]
+            items = self.get("/merge_requests", source_branch=branch, target_branch=base,
+                             state="opened")
+        if items == []:
+            raise MissingDraft("Builder draft missing for assigned branch and target")
+        if not isinstance(items, list) or len(items) != 1:
+            raise Blocked("ambiguous Builder draft")
+        item = items[0]
+        if not isinstance(item, dict) or item.get("draft") is not True:
+            raise Blocked("expected an open draft")
         if self.github:
-            valid = (item["head"]["repo"]["id"] == self.project.id
-                     and item["base"]["repo"]["id"] == self.project.id
-                     and item["head"]["ref"] == branch and item["base"]["ref"] == base
-                     and item["head"]["sha"] == expected)
-            url = item["html_url"]
+            source, target = item["head"], item["base"]
+            ids = [source["repo"]["id"], target["repo"]["id"]]
+            valid = (item["state"] == "open" and source["ref"] == branch
+                     and target["ref"] == base and source["sha"] == expected
+                     and target["sha"] == base_sha)
+            number = item["number"]
+            url = f"https://github.com/{self.project.path}/pull/{number}"
+            valid = valid and item["html_url"] == url
         else:
-            valid = (item["source_project_id"] == self.project.id
-                     and item["target_project_id"] == self.project.id
-                     and item["source_branch"] == branch and item["target_branch"] == base
-                     and item["sha"] == expected)
-            url = item["web_url"]
-        if not valid or not item.get("draft"):
+            ids = [item["source_project_id"], item["target_project_id"]]
+            valid = (item["state"] == "opened" and item["source_branch"] == branch
+                     and item["target_branch"] == base and item["sha"] == expected)
+            number = item["iid"]
+            url = f"https://gitlab.com/{self.project.path}/-/merge_requests/{number}"
+            valid = valid and item["web_url"] == url
+        if (not valid or type(number) is not int or number < 1
+                or any(type(i) is not int or i != self.project.id for i in ids)):
             raise Blocked("draft identity or revision mismatch")
-        return url
+        if not self.contains(expected, base_sha):
+            raise Blocked("draft omits target commit")
+        return {"provider": self.project.provider, "project_id": self.project.id,
+                "number": number, "url": url}
 
     def github_checks(self, sha):
         """Read a complete check set before deciding whether a name is unique."""

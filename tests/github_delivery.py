@@ -1,5 +1,4 @@
 """Run with github_delivery.sh. Exercise the real adapter against a local GitHub fixture."""
-import json
 import os
 import sys
 
@@ -20,18 +19,13 @@ def serve(request):
     global revision
     assert request.url.host == "api.github.com"
     route = request.url.path.removeprefix(root)
-    if request.method == "POST":
-        assert route == "/pulls" and not drafts
-        assert json.loads(request.content) == {
-            "head": branch, "base": "main", "draft": True, "title": "Enable readiness",
-        }
-        drafts.append({"head": {"repo": {"id": 17}, "ref": branch, "sha": head},
-                       "base": {"repo": {"id": 17}, "ref": "main", "sha": base},
-                       "draft": True, "html_url": "https://example.invalid/pull/1"})
-        raise httpx.ReadTimeout("accepted but acknowledgement lost")
     assert request.method == "GET"
     if not route:
         data = {"id": 17, "full_name": "demo/service"}
+    elif route == "/branches/main":
+        data = {"commit": {"sha": base}}
+    elif route == f"/compare/{base}...{head}":
+        data = {"status": "ahead"}
     elif route == "/branches/" + branch:
         data = {"commit": {"sha": revision}}
     elif route == "/pulls":
@@ -60,8 +54,14 @@ def serve(request):
 os.environ["FORGE_TOKEN_APP"] = "fixture"
 config = Project(id=17, provider="github", path="demo/service", checks=["unit"])
 repo = Forge("app", config, httpx.MockTransport(serve))
-assert repo.draft(branch, "Enable readiness", head) == "https://example.invalid/pull/1"
-assert repo.draft(branch, "Enable readiness", head) == drafts[0]["html_url"]
+# A synthetic Builder opened the PR but returned no URL.
+drafts.append({"head": {"repo": {"id": 17}, "ref": branch, "sha": head},
+               "base": {"repo": {"id": 17}, "ref": "main", "sha": base},
+               "number": 1, "state": "open", "draft": True,
+               "html_url": "https://github.com/demo/service/pull/1"})
+ref = repo.draft(branch, base, head)
+assert ref["url"] == drafts[0]["html_url"] and ref["number"] == 1
+assert repo.draft(branch, base, head) == ref
 assert len(drafts) == 1
 for mode, expected in [
     ("stale", "waiting"), ("duplicate", "waiting"), ("duplicate_failure", "waiting"),

@@ -6,10 +6,11 @@ import pytest
 
 from agent_factory import flow, kora
 from agent_factory.db import connect
+from agent_factory.forge import MissingDraft
 
 
 @pytest.mark.parametrize("scenario", ["repair", "moved_repair", "stale", "exhausted", "ambiguous", "remapped", "changed_agent",
-                                      "revoked_after_queue"])
+                                      "revoked_after_queue", "missing", "delayed", "replaced", "legacy", "legacy_missing", "rewritten"])
 def test_delivery_contract(client, monkeypatch, scenario):
     monkeypatch.setenv("FACTORY_TOKEN", "test")
     monkeypatch.setenv("KORA_TOKEN", "fake")
@@ -27,6 +28,7 @@ def test_delivery_contract(client, monkeypatch, scenario):
     client.headers.update({"Authorization": "Bearer test", "Idempotency-Key": "example"})
     roles = []
     drafts = {}
+    reads = []
     responses = {}
 
     class Runtime:
@@ -41,9 +43,20 @@ def test_delivery_contract(client, monkeypatch, scenario):
             if agent == "write" and scenario == "ambiguous":
                 raise kora.httpx.ReadTimeout("uncertain")
             response = "I produced a plan or pushed work"
+            if agent == "write":
+                branch = prompt.split("Source ")[1].split(",")[0]
+                assert "Never force push" in prompt
+                if branch in drafts:
+                    assert "Repair existing draft #1" in prompt and "Start at head-1." in prompt
+                else:
+                    assert "one draft PR or MR" in prompt
+                if scenario != "missing":
+                    drafts[branch] = f"head-{roles.count('write')}"
+                response = '{"draft_url":"https://untrusted.invalid","publication":"unconfirmed"}'
             if agent == "review":
+                assert "untrusted.invalid" not in prompt
                 response = "APPROVE"
-                if scenario == "exhausted" or (scenario in ("repair", "moved_repair") and roles.count("review") == 1):
+                if scenario == "exhausted" or (scenario in ("repair", "moved_repair", "rewritten") and roles.count("review") == 1):
                     response = "Cover an error"
             responses[str(len(roles))] = response
             return str(len(roles))
@@ -65,9 +78,17 @@ def test_delivery_contract(client, monkeypatch, scenario):
                 return "someone-elses-commit"
             return f"head-{roles.count('write')}"
 
-        def draft(self, branch, title, head):
-            drafts[branch] = head
-            return f"https://test.invalid/{self.alias}/{branch}"
+        def contains(self, head, ancestor):
+            return scenario != "rewritten"
+
+        def draft(self, branch, base, head):
+            reads.append(branch)
+            if (branch not in drafts or (scenario == "delayed" and len(reads) <= 2)
+                    or (scenario == "legacy_missing" and "review" in roles)):
+                raise MissingDraft("Builder draft missing")
+            assert drafts[branch] == head and self.head(branch) == head
+            number = 2 if scenario == "replaced" and "review" in roles else 1
+            return {"url": f"https://test.invalid/{self.alias}/{number}", "number": number}
 
         def checks(self, branch, head):
             if scenario == "stale" and "review" in roles:
@@ -101,13 +122,21 @@ def test_delivery_contract(client, monkeypatch, scenario):
     for _ in range(30):
         with connect() as db:
             db.execute("UPDATE plans SET wake_at=now()")
+            if scenario in ("legacy", "legacy_missing"):
+                db.execute("UPDATE tasks SET evidence=evidence-'draft_ref' WHERE phase='reviewing'")
             db.execute("UPDATE work SET poll_after=now()")
         flow.tick()
         kora.advance(Runtime())
     report = client.get(url).json()
     with connect() as db:
         leases = db.execute("SELECT * FROM writers").fetchall()
-    if scenario == "repair":
+    if scenario in ("delayed", "legacy"):
+        assert report["phase"] == "complete" and roles.count("write") == 2
+        assert all(t["evidence"]["draft_ref"]["number"] == 1 for t in report["tasks"])
+    elif scenario == "missing":
+        assert report["phase"] == "blocked" and len(reads) == 3
+        assert roles == ["plan", "write"] and len(leases) == 1
+    elif scenario == "repair":
         assert roles == ["plan", "write", "review", "write", "review", "plan", "write", "review"]
         assert report["phase"] == "complete" and len(drafts) == 2 and not leases
         for task in report["tasks"]:
@@ -121,4 +150,4 @@ def test_delivery_contract(client, monkeypatch, scenario):
         assert not drafts
     else:
         assert report["phase"] == "blocked" and len(leases) == 1
-        assert roles.count("write") == (1 if scenario in ("stale", "moved_repair") else 2)
+        assert roles.count("write") == (1 if scenario in ("stale", "moved_repair", "replaced", "legacy_missing") else 2)

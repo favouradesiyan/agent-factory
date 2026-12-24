@@ -53,6 +53,7 @@ def test_idle_writer_and_unmerged_dependency(client, monkeypatch, outcome):
     assert client.post(path + "/decisions", json={"action": "approve", "revision": 1}).is_success
     calls, drafts, prompts = [], [], []
     branches = {"main": "base"}
+    published = {}
 
     def handler(request):
         assert request.url.path.startswith("/api/v1/runs/")
@@ -79,11 +80,13 @@ def test_idle_writer_and_unmerged_dependency(client, monkeypatch, outcome):
         def head(self, branch):
             return branches[branch]
 
-        def draft(self, branch, title, head):
+        def draft(self, branch, base, head):
             assert calls[-1][1] == "GET"
             assert calls.count((calls[-1][0], "GET")) >= 3
-            drafts.append((branch, self.base))
-            return "https://test.invalid/" + branch
+            assert published[branch] == head and branches[self.base] == base
+            if (branch, self.base) not in drafts:
+                drafts.append((branch, self.base))
+            return {"url": "https://test.invalid/" + branch, "number": len(published)}
 
         def checks(self, branch, head):
             return "passed"
@@ -105,8 +108,8 @@ def test_idle_writer_and_unmerged_dependency(client, monkeypatch, outcome):
                 prompts.append(prompt)
                 task = "api" if "Use the schema" in prompt else "schema"
                 if job["agent"] == "builder":
-                    branch = prompt.split("branch ")[1].split(".")[0]
-                    branches[branch] = task + "-sha"
+                    branch = prompt.split("Source ")[1].split(",")[0]
+                    branches[branch] = published[branch] = task + "-sha"
                 db.execute("UPDATE work SET remote_id=%s WHERE id=%s", (task, job["id"]))
                 db.execute("UPDATE turns SET reply='APPROVE' WHERE work_id=%s", (job["id"],))
         if outcome == "moved" and len(prompts) == 4:
@@ -124,6 +127,7 @@ def test_idle_writer_and_unmerged_dependency(client, monkeypatch, outcome):
         if outcome == "success":
             assert drafts[1][1] == parent
             assert "Start at schema-sha." in prompts[4]
+            assert f"target {parent}, target commit schema-sha" in prompts[4]
             assert "schema-sha..api-sha" in prompts[5]
             assert calls.count(("api", "DELETE")) == 1
         else:
