@@ -88,7 +88,7 @@ def test_idle_writer_and_unmerged_dependency(client, monkeypatch, outcome):
                 drafts.append((branch, self.base))
             return {"url": "https://test.invalid/" + branch, "number": len(published)}
 
-        def checks(self, branch, head):
+        def checks(self, branch, head, ev):
             return "passed"
 
         def contains(self, head, ancestor):

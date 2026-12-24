@@ -140,7 +140,7 @@ def test_two_tasks_repair_and_review_use_approved_identities(client, configured,
             assert heads[branch] == head
             return published[branch]
 
-        def checks(self, branch, head):
+        def checks(self, branch, head, ev):
             return "passed"
 
     monkeypatch.setattr(flow, "Forge", Repo)

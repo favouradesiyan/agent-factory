@@ -90,7 +90,7 @@ def test_delivery_contract(client, monkeypatch, scenario):
             number = 2 if scenario == "replaced" and "review" in roles else 1
             return {"url": f"https://test.invalid/{self.alias}/{number}", "number": number}
 
-        def checks(self, branch, head):
+        def checks(self, branch, head, ev):
             if scenario == "stale" and "review" in roles:
                 raise flow.Blocked("head changed")
             return "passed"

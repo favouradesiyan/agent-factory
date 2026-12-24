@@ -377,6 +377,7 @@ def transition(db, row, plan, task, current, by_id):
             verify_parents(forge, parents, head)
             if "head" in ev and not forge.contains(head, ev["head"]):
                 raise Blocked("repair does not extend previous head")
+        ev.pop("pipeline", None)
         ev.update(head=head, checks="waiting", review=None)
         update(db, pid, task, "checking", ev)
         return True
@@ -393,7 +394,7 @@ def transition(db, row, plan, task, current, by_id):
                 db.execute("UPDATE tasks SET evidence=%s WHERE plan_id=%s AND name=%s",
                            (Jsonb(ev), pid, name))
                 return False
-            ev["checks"] = forge.checks(branch, ev["head"])
+            ev["checks"] = forge.checks(branch, ev["head"], ev)
             if ev["checks"] != "waiting":
                 confirm_draft(forge, ev)
         else:
@@ -412,7 +413,7 @@ def transition(db, row, plan, task, current, by_id):
         answer = "Fix failing CI on " + ev["head"]
     if phase == "reviewing":
         if real and (forge.head(config.base) != ev["base"]
-                     or forge.checks(branch, ev["head"]) != "passed"):
+                     or forge.checks(branch, ev["head"], ev) != "passed"):
             raise Blocked("base, head or checks changed during review")
         if real:
             confirm_draft(forge, ev)
