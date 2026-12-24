@@ -23,16 +23,19 @@ Open [the interactive API](http://127.0.0.1:8000/docs). The smoke test stops and
 ```mermaid
 flowchart TD
     A[Approve tasks] --> B[Plan one task]
-    B --> C[Implement]
-    C --> D[Verify branch and checks]
+    B --> C[Builder pushes and opens draft]
+    C --> D[Worker verifies draft and CI]
     D -->|Pass| E[Independent review]
     D -->|Fail| F{Repairs left?}
     E -->|Changes requested| F
-    F -->|Yes| C
+    F -->|Yes| I[Builder repairs same draft]
+    I --> D
     F -->|No| G[Blocked]
     E -->|Approve| H[Draft ready for maintainer]
     H -->|Release dependent task| B
 ```
+
+For live projects, [configure Builder and the worker separately](docs/integrations.md#builder-publishes-worker-verifies). Builder owns the branch and draft. The worker uses read-only Git host credentials to verify the change. A maintainer merges.
 
 ### Try a conversation
 

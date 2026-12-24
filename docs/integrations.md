@@ -16,7 +16,7 @@ The default demo binds to loopback with no token. Configuring agents or Slack wi
 | `KORA_READER` | Both | Read-only chat alias. Use `reader` explicitly for Slack. Without a reader Slack uses the simulator. |
 | `KORA_URL`, `KORA_TOKEN` | Worker | HTTPS service prefix immediately before `/api/v1/runs` and a scoped tenant access token. |
 | `FACTORY_ROLES`, `FACTORY_PROJECTS` | Both | Role and repository allowlists. Examples below. |
-| `FORGE_TOKEN_WEB` | Worker | Repository API credential for alias `web`. Use uppercase and replace hyphens with underscores. Never configure aliases that normalize to the same name. |
+| `FORGE_TOKEN_WEB` | Worker | Read-only Git host API credential for alias `web`. Use uppercase and replace hyphens with underscores. Never configure aliases that normalize to the same name. |
 | `SLACK_SIGNING_SECRET` | API | Verifies requests against the raw body and timestamp. |
 | `SLACK_BOT_TOKEN` | Worker | Posts replies to approved threads. |
 | `SLACK_ALLOW` | Both | Comma-separated exact `team/channel/user` entries. Empty denies everyone. |
@@ -36,7 +36,7 @@ The worker explicitly requests JSON pages of recorded events by sequence number.
 
 ## Project configuration
 
-These example maps are synthetic. Only the worker receives repository credentials. The Git host client currently supports GitHub.com and GitLab.com. If draft creation loses its response, it looks up the source and target once and accepts only a single matching draft with the expected repository and commit. Uncertain outcomes block the plan. The Kora writer must have its own narrowly scoped repository access. Protect default branches and CI secrets at the Git host.
+These example maps are synthetic. The worker uses the GitHub.com or GitLab.com REST API for independent read-only verification. Builder receives its own access through Kora. Protect default branches and CI secrets at the Git host.
 
 ```json
 {
@@ -73,6 +73,29 @@ Submit a plan with `POST /v1/factory/plans` and a fresh `Idempotency-Key`.
 Read the returned `status_url`. Review the tasks and role choices before posting `{"action":"approve","revision":1}` to its `/decisions` suffix. Pause, resume and cancel use the same endpoint and current revision. Decisions change the revision. A stale revision returns 409. A plan is immutable. Cancel and resubmit under a fresh request key for changed requirements once outstanding writers have stopped.
 
 Selecting `kora` permits repository writes after approval. A task creates its own branch. Each dependent receives the reviewed prerequisite branches, commits and draft links. Within one repository it starts from the last prerequisite in dependency order and targets that branch with a stacked draft. For parallel prerequisites, include all their reviewed commits in the new branch. The worker verifies ancestry using GitHub compare or GitLab merge base and blocks a moved or missing prerequisite. Keep prerequisite branches available until review finishes. Across repositories the agent receives the reference data while starting from its own configured base. Coordinate deployment order separately. All merges remain manual. Each recorded review applies only to its observed base and head. Recheck both and CI before merging, including after the factory has finished.
+
+### Builder publishes, worker verifies
+
+A plan grants Builder one source branch and a pinned starting commit. The worker allocates the name and holds the writer lease. It never creates a remote branch, opens a PR or MR, edits a draft or merges. Only a maintainer decides whether to merge.
+
+**Configure two separate identities**
+
+- Give the worker a read-only `FORGE_TOKEN_<ALIAS>` scoped to the configured repository. On GitHub.com, use read access to metadata, contents, [pull requests](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests) and [checks](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference). On GitLab.com, use a project-scoped identity with `read_api` and permission to read the repository, merge requests, pipelines and jobs. Verify actual access against an isolated project. Keep Kora run control separate.
+- Give Builder its own restricted Kora tools and repository credentials for pushing its assigned branch and creating a draft. Enforce branch protection, prohibit force pushes, disable merge privileges and isolate untrusted CI from secrets. Prompts alone cannot enforce permissions. Keep Reader, Planner and Reviewer read-only. Never share Builder credentials with the worker or put secrets in a task, remote URL or reply.
+
+**Kora Builder instructions**
+
+Use the same publication capability for a direct Kora run and a Factory plan. A direct run follows its own authorized branch policy. For a plan, use only the assigned provider, repository, source, effective target and pinned SHAs. Never substitute a fixed project or default branch. Check the target and starting commit. If the initial source already exists unexpectedly, stop for reconciliation.
+
+1. Create the initial branch at the assigned start commit. Implement the acceptance criteria, run checks, commit and push. Open exactly one draft against the assigned target with a task-specific title, change summary and test results. Use an authorized Builder-side draft tool on GitHub. GitLab can create a draft on the initial push with [push options](https://docs.gitlab.com/topics/git/commit/#push-options-for-merge-requests). Use validated branch names and pass arguments directly, without evaluating any task text as shell code.
+2. Return the branch, target, head SHA, tests and draft URL when available. If the push or publication response is lost, report uncertainty. Do not retry publication. The worker trusts only the configured host and never follows a supplied URL.
+3. For repairs, verify the existing draft and previous head, then extend that commit and push only to the assigned branch. Never replace the draft, rewrite history, mark it ready, merge or enable auto-merge.
+
+**Verification**
+
+After confirmed writer shutdown, the worker reads the exact open draft and verifies project IDs on both sides, branches, head, pinned target and commit ancestry. It stores the canonical URL in `evidence.draft` and the provider, numeric project ID, PR number or MR IID and URL in `evidence.draft_ref`. Initial discovery permits three reads across scheduler ticks, within the plan deadline. Conflicting or changed evidence blocks the plan. Checks and independent review must cover the new head after each repair.
+
+Exact branch pipelines take precedence on GitLab. If absent, the worker looks up the verified MR's current pipeline and checks its membership in [that MR's pipeline list](https://docs.gitlab.com/api/merge_requests/#list-merge-request-pipelines). A detached head ref must test the source SHA. For a [merged result](https://docs.gitlab.com/ci/pipelines/merged_results_pipelines/), the synthetic merge commit must have exactly the pinned target and source as its two parents, in that order. Jobs must reference the tested SHA. The worker records the pipeline ID, ref and SHA in `evidence.pipeline`. Unsupported refs, changed associations and unverifiable parents block delivery. A missing pipeline or incomplete required jobs remain pending within the deadline. Validate the project's actual pipeline ref format and permissions before rollout.
 
 ### Choose roles per task
 
