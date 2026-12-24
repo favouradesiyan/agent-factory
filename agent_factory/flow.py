@@ -249,9 +249,9 @@ def confirm_draft(forge, ev):
 def builder_prompt(config, task, ev, context):
     source = ev["branch"]
     target = config.base if config else "main"
-    host = config.provider if config else "simulated"
+    host = f"{config.provider} project {config.path}" if config else "simulated"
     start = ev.get("head", ev["base"])
-    if "head" in ev:
+    if "draft_ref" in ev:
         action = (f"Repair existing draft #{ev['draft_ref']['number']} on the assigned branch. "
                   "Check the previous head before editing. Never open a second draft.")
     else:
@@ -336,7 +336,8 @@ def transition(db, row, plan, task, current, by_id):
     if parents and real and phase != "implementing":
         verify_parents(forge, parents)
     if phase == "pending":
-        wid = dispatch(db, row, plan, task, roles["planner"], "Plan only. Give testable acceptance criteria. Do not write. " + context)
+        prompt = "Plan only. Give testable acceptance criteria. Do not write. " + context
+        wid = dispatch(db, row, plan, task, roles["planner"], prompt)
         update(db, pid, task, "planning", {"branch": branch, "project": identity,
                                           "prerequisites": deps}, wid)
         return True
@@ -388,7 +389,7 @@ def transition(db, row, plan, task, current, by_id):
             except MissingDraft:
                 # Only the initial lookup can wait for publication. Keep the writer
                 # lease and persist the count across restarts without another run.
-                if "draft" in ev or ev.get("draft_misses", 0) >= 2:
+                if "draft" in ev or "draft_ref" in ev or ev.get("draft_misses", 0) >= 2:
                     raise
                 ev["draft_misses"] = ev.get("draft_misses", 0) + 1
                 db.execute("UPDATE tasks SET evidence=%s WHERE plan_id=%s AND name=%s",
@@ -412,10 +413,10 @@ def transition(db, row, plan, task, current, by_id):
             return True
         answer = "Fix failing CI on " + ev["head"]
     if phase == "reviewing":
-        if real and (forge.head(config.base) != ev["base"]
-                     or forge.checks(branch, ev["head"], ev) != "passed"):
-            raise Blocked("base, head or checks changed during review")
         if real:
+            confirm_draft(forge, ev)
+            if forge.checks(branch, ev["head"], ev) != "passed":
+                raise Blocked("checks changed during review")
             confirm_draft(forge, ev)
         if not real or answer.strip() == "APPROVE":
             ev["review"] = {"agent": roles["reviewer"], "head": ev["head"], "base": ev["base"]}

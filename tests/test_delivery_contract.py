@@ -29,6 +29,7 @@ def test_delivery_contract(client, monkeypatch, scenario):
     roles = []
     drafts = {}
     reads = []
+    moved = False
     responses = {}
 
     class Runtime:
@@ -74,7 +75,7 @@ def test_delivery_contract(client, monkeypatch, scenario):
         def head(self, branch):
             if branch == "main":
                 return "base"
-            if scenario == "moved_repair" and "review" in roles:
+            if moved:
                 return "someone-elses-commit"
             return f"head-{roles.count('write')}"
 
@@ -122,6 +123,8 @@ def test_delivery_contract(client, monkeypatch, scenario):
     for _ in range(30):
         with connect() as db:
             db.execute("UPDATE plans SET wake_at=now()")
+            if scenario == "moved_repair":
+                moved = bool(db.execute("SELECT 1 FROM tasks WHERE phase='repair'").fetchone())
             if scenario in ("legacy", "legacy_missing"):
                 db.execute("UPDATE tasks SET evidence=evidence-'draft_ref' WHERE phase='reviewing'")
             db.execute("UPDATE work SET poll_after=now()")
@@ -150,4 +153,6 @@ def test_delivery_contract(client, monkeypatch, scenario):
         assert not drafts
     else:
         assert report["phase"] == "blocked" and len(leases) == 1
+        if scenario == "moved_repair":
+            assert report["history"][-1]["details"]["reason"] == "base or head changed before repair"
         assert roles.count("write") == (1 if scenario in ("stale", "moved_repair", "replaced", "legacy_missing") else 2)

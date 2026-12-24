@@ -74,10 +74,11 @@ def verify_source(row):
                 raise Blocked("prerequisite changed while waiting")
         if "head" in evidence and forge.head(evidence["branch"]) != evidence["head"]:
             raise Blocked("head changed while waiting")
+        if "head" in evidence:
+            flow.confirm_draft(forge, evidence)
         if row["task_phase"] == "reviewing":
             if forge.checks(evidence["branch"], evidence["head"], evidence) != "passed":
                 raise Blocked("checks changed while waiting")
-        if "head" in evidence:
             flow.confirm_draft(forge, evidence)
     finally:
         forge.http.close()
