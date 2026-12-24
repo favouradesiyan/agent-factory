@@ -29,7 +29,7 @@ flowchart TD
 
 A submitted plan contains explicit tasks, role aliases and retry limits. The service stores the configured project identities and agent IDs with the plan. Approval is versioned. A changed target requires a new plan. The coordinator selects a runnable task under a row lock, records each attempt and reserves a writer generation before implementation. A second writer cannot claim the same project and branch. Budget and deadline checks survive restart.
 
-The worker can start independent tasks up to the plan limit. The draft check waits for the exact branch head, configured successful checks and a separate reviewer. A repair invalidates old evidence. The owner can pause dispatch or cancel. A cancelled workflow may have live external activity that still requires operator reconciliation.
+The worker can start independent tasks up to the plan limit. Builder pushes its assigned branch and opens a single draft. After confirming writer shutdown the worker discovers that draft using read-only Git host access. It verifies the source, target, ancestry, host identity and required checks before requesting independent review. It checks delivery again before accepting the review. A repair invalidates old evidence. The owner can pause dispatch or cancel. A cancelled workflow may have live external activity that still requires operator reconciliation.
 
 The Slack callback verifies the timestamp and raw signature, resolves an allowlisted thread owner, and commits the event and work in one transaction. The worker publishes status using a durable outbox. The API, worker and schema job use the same runtime image with different commands.
 

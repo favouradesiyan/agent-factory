@@ -46,7 +46,7 @@ def waiting(client, monkeypatch):
             return state["base"] if branch == "main" else "b" * 40
 
         def draft(self, *args):
-            return "https://example.invalid/draft"
+            return state["published"]
 
         def checks(self, *args):
             return state["checks"]
@@ -61,6 +61,8 @@ def waiting(client, monkeypatch):
         state["starts"].append(json.loads(req.content)["agent_type_id"])
         if state.get("lost"):
             raise httpx.ReadTimeout("unknown")
+        if state["starts"][-1] == "b":
+            state["published"] = {"number": 1, "url": "https://example.invalid/draft"}
         return httpx.Response(201, json={"id": "abc"})
 
     def capacity(req):

@@ -66,63 +66,85 @@ def test_budget_and_cancel(client):
 
 
 @pytest.mark.parametrize("provider", ["github", "gitlab"])
-@pytest.mark.parametrize("outcome", ["ok", "lost", "unknown", "expired", "wrong_target"])
-def test_forge_reconciles_draft_and_checks(monkeypatch, provider, outcome):
-    monkeypatch.setenv("FORGE_TOKEN_DEMO", "fixture")
-    gh = provider == "github"
-    path = "group/repo" if gh else "group/nested/repo"
-    config = Project(provider=provider, id=17, path=path, checks=["test"])
-    drafts, writes = [], []
-    target_id = 33 if outcome == "wrong_target" else 17
-    sha = "a" * 40
-    branch = "factory/feature"
-    current = [sha]
-    identity = [17]
+def test_missing_draft_never_writes(monkeypatch, provider):
+    monkeypatch.setenv("FORGE_TOKEN_APP", "fixture")
+    project = Project(provider=provider, id=1, path="demo/app", checks=["test"])
+    head, base = "a" * 40, "b" * 40
 
-    def handler(req):
+    def serve(req):
+        assert req.method == "GET", "worker tried to publish a draft"
+        if "/branches/" in req.url.path:
+            sha = base if req.url.path.endswith("/main") else head
+            return httpx.Response(200, json={"commit": {"sha": sha, "id": sha}})
+        if req.url.path.endswith(("/pulls", "/merge_requests")):
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json={"id": 1, "full_name": "demo/app",
+                                         "path_with_namespace": "demo/app"})
+
+    repo = Forge("app", project, httpx.MockTransport(serve))
+    with pytest.raises(Blocked, match="missing"):
+        repo.draft("factory/task", base, head)
+
+
+@pytest.mark.parametrize("provider", ["github", "gitlab"])
+@pytest.mark.parametrize("case", [
+    "valid", "fork", "target_id", "wrong_branch", "wrong_target", "closed", "ready",
+    "duplicate", "stale", "moved_base", "wrong_url", "denied", "no_ancestry", "bad_number",
+])
+def test_verify_builder_draft(monkeypatch, provider, case):
+    monkeypatch.setenv("FORGE_TOKEN_APP", "fixture")
+    gh = provider == "github"
+    path = "demo/app" if gh else "demo/sub/app"
+    project = Project(provider=provider, id=17, path=path, base="develop", checks=["unit"])
+    branch, head, base = "factory/feature", "a" * 40, "b" * 40
+    source_id = 13 if case == "fork" else 17
+    target_id = 99 if case == "target_id" else 17
+    source = "unexpected" if case == "wrong_branch" else branch
+    target = "main" if case == "wrong_target" else project.base
+    sha = base if case == "stale" else head
+    number = True if case == "bad_number" else 31
+    url = (f"https://github.com/{path}/pull/31" if gh
+           else f"https://gitlab.com/{path}/-/merge_requests/31")
+    item = {"draft": case != "ready", "state": "open" if gh else "opened"}
+    if case == "closed":
+        item["state"] = "closed"
+    link = "https://untrusted.invalid" if case == "wrong_url" else url
+    if gh:
+        item.update(number=number, html_url=link,
+                    head={"repo": {"id": source_id}, "ref": source, "sha": sha},
+                    base={"repo": {"id": target_id}, "ref": target, "sha": base})
+    else:
+        item.update(iid=number, web_url=link, source_project_id=source_id,
+                    target_project_id=target_id, source_branch=source, target_branch=target, sha=sha)
+
+    def serve(req):
+        assert req.method == "GET"
+        assert req.url.host == ("api.github.com" if gh else "gitlab.com")
         route = req.url.path
         if "/branches/" in route:
-            data = {"commit": {"sha": current[0], "id": current[0]}}
+            value = base if route.endswith("/develop") and case != "moved_base" else head
+            data = {"commit": {"sha": value, "id": value}}
         elif route.endswith(("/pulls", "/merge_requests")):
-            if req.method == "POST":
-                writes.append(req)
-                if outcome == "expired":
-                    return httpx.Response(401)
-                if outcome == "unknown":
-                    raise httpx.ReadTimeout("no response")
-                data = {"draft": True, "head": {"repo": {"id": 17}, "ref": branch, "sha": sha},
-                        "base": {"ref": "main", "repo": {"id": target_id}}, "source_branch": branch, "target_branch": "main",
-                        "source_project_id": 17, "target_project_id": target_id, "sha": sha,
-                        "web_url": "draft", "html_url": "draft"}
-                drafts.append(data)
-                if outcome == "lost":
-                    raise httpx.ReadTimeout("accepted before timeout")
-            else:
-                data = drafts
-        elif route.endswith("/check-runs"):
-            data = {"total_count": 1, "check_runs": [{"id": 3, "status": "completed",
-                     "name": "test", "head_sha": sha, "conclusion": "success"}]}
-        elif route.endswith("/pipelines"):
-            data = [{"sha": sha, "id": 7, "ref": branch, "status": "success"}]
-        elif route.endswith("/jobs"):
-            data = [{"name": "test", "status": "success", "commit": {"id": sha}}]
+            if case == "denied":
+                return httpx.Response(403)
+            assert req.url.params["base" if gh else "target_branch"] == "develop"
+            data = [item, item] if case == "duplicate" else [item]
+        elif "/compare/" in route or route.endswith("/merge_base"):
+            data = ({"status": "diverged", "id": head} if case == "no_ancestry"
+                    else {"status": "ahead", "id": base})
         else:
-            data = {"id": identity[0], "full_name": path, "path_with_namespace": path}
+            data = {"id": 17, "full_name": path, "path_with_namespace": path}
         return httpx.Response(200, json=data)
 
-    transport = httpx.MockTransport(handler)
-    client = Forge("demo", config, transport)
-    if outcome in ("unknown", "expired", "wrong_target"):
-        with pytest.raises(httpx.HTTPStatusError if outcome == "expired" else Blocked):
-            client.draft(branch, "change", sha)
-        assert len(writes) == 1
-        return
-    assert client.draft(branch, "change", sha) == client.draft(branch, "change", sha) == "draft"
-    assert len(drafts) == len(writes) == 1
-    assert client.checks(branch, sha) == "passed"
-    current[0] = "b" * 40
-    with pytest.raises(Blocked):
-        client.checks(branch, sha)
-    identity[0] = 18
-    with pytest.raises(Blocked):
-        Forge("demo", config, transport)
+    repo = Forge("app", project, httpx.MockTransport(serve))
+    if case == "valid":
+        ev = {"branch": branch, "base": base, "head": head, "draft": url}
+        flow.confirm_draft(repo, ev)
+        flow.confirm_draft(repo, ev)
+        assert ev["draft_ref"] == {"provider": provider, "project_id": 17, "number": 31, "url": url}
+        ev["draft"] = url + "0"
+        with pytest.raises(Blocked, match="changed"):
+            flow.confirm_draft(repo, ev)
+    else:
+        with pytest.raises(httpx.HTTPStatusError if case == "denied" else Blocked):
+            repo.draft(branch, base, head)

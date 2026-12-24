@@ -63,6 +63,8 @@ def verify_source(row):
     evidence = row["evidence"]
     task = next(t for t in row["spec"]["tasks"] if t["id"] == row["name"])
     project = Project.model_validate(row["policy"]["targets"][task["project"]])
+    if "base_branch" in evidence:
+        project = project.model_copy(update={"base": evidence["base_branch"]})
     forge = Forge(task["project"], project)
     try:
         if forge.head(evidence.get("base_branch", project.base)) != evidence["base"]:
@@ -72,9 +74,12 @@ def verify_source(row):
                 raise Blocked("prerequisite changed while waiting")
         if "head" in evidence and forge.head(evidence["branch"]) != evidence["head"]:
             raise Blocked("head changed while waiting")
+        if "head" in evidence:
+            flow.confirm_draft(forge, evidence)
         if row["task_phase"] == "reviewing":
-            if forge.checks(evidence["branch"], evidence["head"]) != "passed":
+            if forge.checks(evidence["branch"], evidence["head"], evidence) != "passed":
                 raise Blocked("checks changed while waiting")
+            flow.confirm_draft(forge, evidence)
     finally:
         forge.http.close()
 

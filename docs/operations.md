@@ -40,6 +40,16 @@ Migration 007 adds a sequence to the notification outbox. Drain pending Slack me
 
 Migration 008 adds nullable source run and sequence fields to each turn. It can attribute only the most recent dispatched answer from a legacy conversation's saved cursor. Earlier turns remain readable and their origin stays unknown. A worker must never guess an earlier run ID. A completed session with missing evidence requires operator investigation. The older API ignores the new columns on rollback.
 
+## Switch draft publication to Builder
+
+Before upgrading from v0.0.2, pause new project intake and drain writers, including queued and warming tasks. Reconcile outstanding starts and inspect the remote branches. An older prompt may have asked the writer to push without opening a draft. Do not replay that writer or assume publication succeeded. Keep the writer lease until shutdown and delivery are accounted for.
+
+No schema migration is needed for this change. The new fields live in task evidence JSON. A URL-only record must match a fresh host lookup before the worker pins the draft identity. Missing or conflicting drafts require manual reconciliation. Update the external [Kora Builder instructions and grants](integrations.md#builder-publishes-worker-verifies) alongside the worker. Reduce Git host access on the worker to reads. Keep the existing scoped Kora start, read and terminate permissions.
+
+For the first live check, approve one isolated documentation task. Confirm one Builder-authored draft, a read-only worker, the exact tested diff, a read-only reviewer and a maintainer merge decision. Request a correction and verify the same draft number and a new tested head. Check Slack reports only the verified link.
+
+On rollback, retain the read-only worker credentials. Keep project dispatch paused if the old worker could attempt draft publication. Reconcile existing leases and drafts before enabling a compatible version. Conversation recovery remains independent.
+
 ## Diagnose a stalled project
 
 Read the plan status, revision, history, work ID, outstanding writer generation and evidence. Investigate using protected database access. These example queries omit user text and tokens.
